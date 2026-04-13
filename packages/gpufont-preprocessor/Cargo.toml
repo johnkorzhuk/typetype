@@ -1,0 +1,51 @@
+[package]
+name = "gpufont-preprocessor"
+version = "0.1.0"
+edition = "2021"
+
+[[bin]]
+name = "preprocess"
+path = "src/bin/preprocess.rs"
+
+[lib]
+crate-type = ["cdylib", "rlib"]
+
+[features]
+default = ["cli", "parallel"]
+cli = ["clap", "tracing-subscriber"]
+parallel = ["rayon"]
+wasm = ["wasm-bindgen", "console_error_panic_hook", "js-sys", "serde-wasm-bindgen"]
+
+[dependencies]
+ttf-parser = "0.25"
+half = { version = "2.4", features = ["serde"] }
+serde = { version = "1.0", features = ["derive"] }
+serde_json = "1.0"
+thiserror = "2.0"
+tracing = "0.1"
+flate2 = "1.0"
+
+# Optional: CLI dependencies
+clap = { version = "4.5", features = ["derive"], optional = true }
+tracing-subscriber = { version = "0.3", features = ["env-filter"], optional = true }
+
+# Optional: Parallel processing (not available in WASM)
+rayon = { version = "1.10", optional = true }
+
+# Optional: WASM dependencies
+wasm-bindgen = { version = "0.2", optional = true }
+console_error_panic_hook = { version = "0.1", optional = true }
+js-sys = { version = "0.3", optional = true }
+serde-wasm-bindgen = { version = "0.6", optional = true }
+
+[profile.release]
+opt-level = 3
+lto = true
+
+[profile.release-wasm]
+inherits = "release"
+opt-level = "s"
+lto = true
+
+[package.metadata.wasm-pack.profile.release]
+wasm-opt = false
