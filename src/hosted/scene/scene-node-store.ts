@@ -69,6 +69,22 @@ export function createSceneNode(node: AnySceneNode): void {
 }
 
 /**
+ * Import multiple nodes in a single atomic store update.
+ * Avoids O(n²) overhead from calling createSceneNode() in a loop.
+ */
+export function importNodes(nodes: AnySceneNode[]): void {
+  sceneNodeStore.setState((state) => {
+    const newNodes = new Map(state.nodes);
+    const newZOrder = [...state.zOrder];
+    for (const node of nodes) {
+      newNodes.set(node.id, node);
+      newZOrder.push(node.id);
+    }
+    return { ...state, nodes: newNodes, zOrder: newZOrder };
+  });
+}
+
+/**
  * Get a scene node by ID
  */
 export function getSceneNode(id: string): AnySceneNode | undefined {
