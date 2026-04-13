@@ -2,3 +2,5 @@ node_modules/
 dist/
 dev_images/
 *.wasm
+packages/gpufont-preprocessor/target/
+packages/gpufont-preprocessor/pkg/
