@@ -263,7 +263,11 @@ function computeBBox(curves: QuadraticCurve[]): BBox {
     maxX = Math.max(maxX, c.p1.x, c.p2.x, c.p3.x);
     maxY = Math.max(maxY, c.p1.y, c.p2.y, c.p3.y);
   }
-  return { minX, minY, maxX, maxY };
+  // Pad bbox so the AA coverage function has room to fade to zero at edges.
+  // Without this, subpixel quad alignment during pan/zoom clips the transition,
+  // producing thin fill-colored lines at shape boundaries.
+  const pad = 2;
+  return { minX: minX - pad, minY: minY - pad, maxX: maxX + pad, maxY: maxY + pad };
 }
 
 function computeHorizontalBands(curves: QuadraticCurve[], bbox: BBox): Band[] {
