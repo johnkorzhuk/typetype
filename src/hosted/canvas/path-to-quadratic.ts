@@ -336,12 +336,24 @@ export interface GPUShapeData {
 /**
  * Process imported Figma geometry into GPU-ready buffer data for the Slug shader.
  */
+/** 2x3 affine transform: [[a, b, tx], [c, d, ty]] */
+export type AffineTransform = [[number, number, number], [number, number, number]];
+
+function transformPoint(p: Point, t: AffineTransform): Point {
+  return {
+    x: t[0][0] * p.x + t[0][1] * p.y + t[0][2],
+    y: t[1][0] * p.x + t[1][1] * p.y + t[1][2],
+  };
+}
+
 export function processGeometryForGPU(
   shapes: Array<{
     type: "vector-network" | "svg-paths";
     vertices?: Array<{ x: number; y: number }>;
     segments?: Array<{ start: number; end: number; tangentStart: Point; tangentEnd: Point }>;
     paths?: Array<{ data: string }>;
+    /** Affine transform to bake into geometry (absoluteTransform from Figma) */
+    transform?: AffineTransform;
   }>
 ): GPUShapeData {
   const allCurves: QuadraticCurve[] = [];
@@ -364,6 +376,17 @@ export function processGeometryForGPU(
       for (const path of shape.paths) {
         cubics.push(...parseSvgPath(path.data));
       }
+    }
+
+    // Apply affine transform to bake world position/rotation/scale into geometry
+    if (shape.transform) {
+      const t = shape.transform;
+      cubics = cubics.map((c) => ({
+        p0: transformPoint(c.p0, t),
+        p1: transformPoint(c.p1, t),
+        p2: transformPoint(c.p2, t),
+        p3: transformPoint(c.p3, t),
+      }));
     }
 
     // Convert cubics to quadratics

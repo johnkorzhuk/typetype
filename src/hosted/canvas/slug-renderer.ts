@@ -1,8 +1,11 @@
 /**
  * Standalone Slug renderer for arbitrary vector shapes.
  *
- * Takes processed GPU shape data and renders it using the Slug fragment shader.
- * Simpler than use-gpu-font-renderer (no font concepts, no variable fonts).
+ * Performance-focused design:
+ * - Single draw call per frame (per-instance color, no multi-pass)
+ * - Pre-allocated staging buffers (no per-frame allocations)
+ * - Band-accelerated fragment shader (O(√n) per pixel)
+ * - ResizeObserver for canvas resize (not polled every frame)
  */
 
 import { SLUG_SHADER_CODE } from "./slug-shader";
@@ -12,7 +15,6 @@ export interface SlugRendererOptions {
   zoom: number;
   panX: number;
   panY: number;
-  color: [number, number, number, number];
   backgroundColor: [number, number, number, number];
   /** If provided, auto-fit zoom to show this bounding box */
   contentBounds?: { minX: number; minY: number; maxX: number; maxY: number };
@@ -28,7 +30,15 @@ export interface ShapeInstance {
   /** Position in canvas coordinates */
   x: number;
   y: number;
+  /** Per-instance color [r, g, b, a] in 0-1 range */
+  color: [number, number, number, number];
+  /** World-space clip rect [minX, minY, maxX, maxY]. Pixels outside are discarded. */
+  clipRect?: [number, number, number, number];
 }
+
+// Instance stride: 48 bytes (glyph_id u32, x f32, y f32, _pad f32, color vec4<f32>, clip_rect vec4<f32>)
+const INSTANCE_STRIDE_BYTES = 48;
+const INSTANCE_STRIDE_F32 = 12;
 
 export class SlugRenderer {
   private device: GPUDevice;
@@ -48,10 +58,25 @@ export class SlugRenderer {
   private shapeData: GPUShapeData | null = null;
   private maxInstances = 4096;
 
+  // Pre-allocated staging buffers (reused every frame)
+  private uniformStaging = new Float32Array(40);
+  private instanceStaging: ArrayBuffer;
+  private instanceStagingF32: Float32Array;
+  private instanceStagingU32: Uint32Array;
+
+  // ResizeObserver for efficient canvas resize detection
+  private resizeObserver: ResizeObserver | null = null;
+  private needsResize = true;
+
   constructor(device: GPUDevice, canvas: HTMLCanvasElement) {
     this.device = device;
     this.canvas = canvas;
     this.canvasFormat = navigator.gpu.getPreferredCanvasFormat();
+
+    // Pre-allocate instance staging buffer
+    this.instanceStaging = new ArrayBuffer(this.maxInstances * INSTANCE_STRIDE_BYTES);
+    this.instanceStagingF32 = new Float32Array(this.instanceStaging);
+    this.instanceStagingU32 = new Uint32Array(this.instanceStaging);
 
     this.context = canvas.getContext("webgpu")!;
     this.context.configure({
@@ -63,6 +88,12 @@ export class SlugRenderer {
     this.createPipeline();
     this.createStaticBuffers();
     this.createDepthAndMSAA();
+
+    // Use ResizeObserver instead of polling every frame
+    this.resizeObserver = new ResizeObserver(() => {
+      this.needsResize = true;
+    });
+    this.resizeObserver.observe(canvas);
   }
 
   private createPipeline(): void {
@@ -79,7 +110,13 @@ export class SlugRenderer {
       fragment: {
         module: shaderModule,
         entryPoint: "fs_main",
-        targets: [{ format: this.canvasFormat }],
+        targets: [{
+          format: this.canvasFormat,
+          blend: {
+            color: { srcFactor: "src-alpha", dstFactor: "one-minus-src-alpha" },
+            alpha: { srcFactor: "one", dstFactor: "one-minus-src-alpha" },
+          },
+        }],
       },
       primitive: {
         topology: "triangle-list",
@@ -97,12 +134,12 @@ export class SlugRenderer {
 
   private createStaticBuffers(): void {
     this.uniformBuffer = this.device.createBuffer({
-      size: 160, // 40 floats * 4 bytes = 160 (shader expects at least 144)
+      size: 160, // 40 floats * 4 bytes
       usage: GPUBufferUsage.UNIFORM | GPUBufferUsage.COPY_DST,
     });
 
     this.instanceBuffer = this.device.createBuffer({
-      size: this.maxInstances * 16,
+      size: this.maxInstances * INSTANCE_STRIDE_BYTES,
       usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
     });
   }
@@ -163,8 +200,7 @@ export class SlugRenderer {
     });
     this.device.queue.writeBuffer(this.bandIndicesBuffer, 0, new Uint32Array(data.bandIndices));
 
-    // Auto layout only includes bindings 0-3 (shader compiler optimizes out
-    // band bindings 4 & 5 since vs_main/fs_main iterate all curves directly)
+    // Bind ALL 6 buffers including bands for O(√n) fragment shader
     this.bindGroup = this.device.createBindGroup({
       layout: this.pipeline!.getBindGroupLayout(0),
       entries: [
@@ -172,29 +208,36 @@ export class SlugRenderer {
         { binding: 1, resource: { buffer: this.instanceBuffer! } },
         { binding: 2, resource: { buffer: this.glyphDataBuffer } },
         { binding: 3, resource: { buffer: this.curveBuffer } },
+        { binding: 4, resource: { buffer: this.bandBuffer } },
+        { binding: 5, resource: { buffer: this.bandIndicesBuffer } },
       ],
     });
   }
 
   /**
-   * Render shapes to the canvas.
-   * When clear=false, the render pass loads existing content (for multi-pass per-color rendering).
+   * Render all shape instances in a single draw call.
+   * Instances carry their own color — no multi-pass needed.
    */
-  render(instances: ShapeInstance[], options: SlugRendererOptions, clear: boolean = true): void {
+  render(instances: ShapeInstance[], options: SlugRendererOptions): void {
     if (!this.pipeline || !this.bindGroup || !this.shapeData) return;
+    if (instances.length === 0) return;
 
-    // Handle canvas resize
-    const dpr = window.devicePixelRatio || 1;
-    const displayW = Math.floor(this.canvas.clientWidth * dpr);
-    const displayH = Math.floor(this.canvas.clientHeight * dpr);
-    if (this.canvas.width !== displayW || this.canvas.height !== displayH) {
-      this.canvas.width = displayW;
-      this.canvas.height = displayH;
-      this.createDepthAndMSAA();
+    // Handle canvas resize (only when ResizeObserver fires)
+    if (this.needsResize) {
+      this.needsResize = false;
+      const dpr = window.devicePixelRatio || 1;
+      const displayW = Math.floor(this.canvas.clientWidth * dpr);
+      const displayH = Math.floor(this.canvas.clientHeight * dpr);
+      if (this.canvas.width !== displayW || this.canvas.height !== displayH) {
+        this.canvas.width = displayW;
+        this.canvas.height = displayH;
+        this.createDepthAndMSAA();
+      }
     }
 
-    // Update uniforms
-    const uniformData = new Float32Array(40);
+    // Fill uniform staging buffer (reused, no allocation)
+    const u = this.uniformStaging;
+    u.fill(0);
 
     // Compute base zoom/pan from content bounds (auto-fit), then apply user zoom/pan on top
     let baseZoom = 1;
@@ -218,57 +261,64 @@ export class SlugRenderer {
       }
     }
 
-    // Combine: user zoom multiplies base zoom, user pan adds to base pan
     const totalZoom = baseZoom * options.zoom;
     const totalPanX = basePanX + options.panX;
     const totalPanY = basePanY + options.panY;
 
     // View transform matrix
-    uniformData[0] = totalZoom; uniformData[5] = totalZoom; uniformData[10] = 1; uniformData[15] = 1;
-    uniformData[12] = totalPanX * totalZoom;
-    uniformData[13] = totalPanY * totalZoom;
+    u[0] = totalZoom; u[5] = totalZoom; u[10] = 1; u[15] = 1;
+    u[12] = totalPanX * totalZoom;
+    u[13] = totalPanY * totalZoom;
     // Canvas dimensions
-    uniformData[16] = this.canvas.width;
-    uniformData[17] = this.canvas.height;
-    // Font size / units per em — for shapes we use 1:1 (coords are already in pixels)
-    uniformData[18] = 1.0;  // fontSize
-    uniformData[19] = 1.0;  // unitsPerEm
-    // Color
-    uniformData[20] = options.color[0]; uniformData[21] = options.color[1];
-    uniformData[22] = options.color[2]; uniformData[23] = options.color[3];
+    u[16] = this.canvas.width;
+    u[17] = this.canvas.height;
+    // Font size / units per em — for shapes we use 1:1
+    u[18] = 1.0;  // fontSize
+    u[19] = 1.0;  // unitsPerEm
+    // Color (fallback, overridden by per-instance color)
+    u[20] = 1; u[21] = 1; u[22] = 1; u[23] = 1;
     // Background
-    uniformData[24] = options.backgroundColor[0]; uniformData[25] = options.backgroundColor[1];
-    uniformData[26] = options.backgroundColor[2]; uniformData[27] = options.backgroundColor[3];
-    // Scale: node_scale_x, node_scale_y
-    // For Figma data (Y-down), use nodeScaleY=-1 to flip the already-negated bbox Y back
-    uniformData[28] = 1;
-    uniformData[29] = options.nodeScaleY ?? 1;
-    // Center for the flip transform — must be in world space (after view transform)
-    // The flip formula: y' = center + (y - center) * scaleY = y * scaleY + center * (1 - scaleY)
-    // For scaleY=-1: y' = -y + 2*center → flips around center
-    uniformData[30] = 0; // node_center_x
-    uniformData[31] = options.nodeCenterY ?? 0;
-    // Rotation, perspective — defaults
-    uniformData[35] = 5000;
+    u[24] = options.backgroundColor[0]; u[25] = options.backgroundColor[1];
+    u[26] = options.backgroundColor[2]; u[27] = options.backgroundColor[3];
+    // Scale
+    u[28] = 1;
+    u[29] = options.nodeScaleY ?? 1;
+    u[30] = 0;
+    u[31] = options.nodeCenterY ?? 0;
+    // Perspective
+    u[35] = 5000;
 
-    this.device.queue.writeBuffer(this.uniformBuffer!, 0, uniformData);
+    this.device.queue.writeBuffer(this.uniformBuffer!, 0, u);
 
-    // Update instances
+    // Fill instance staging buffer (reused, no allocation)
     const count = Math.min(instances.length, this.maxInstances);
-    const instanceBuf = new ArrayBuffer(count * 16);
-    const instanceU32 = new Uint32Array(instanceBuf);
-    const instanceF32 = new Float32Array(instanceBuf);
+    const iU32 = this.instanceStagingU32;
+    const iF32 = this.instanceStagingF32;
 
     for (let i = 0; i < count; i++) {
       const inst = instances[i]!;
-      instanceU32[i * 4] = inst.shapeIndex;
-      instanceF32[i * 4 + 1] = inst.x;
-      instanceF32[i * 4 + 2] = inst.y;
-      instanceF32[i * 4 + 3] = 0;
+      const offset = i * INSTANCE_STRIDE_F32;
+      iU32[offset] = inst.shapeIndex;        // glyph_id (u32)
+      iF32[offset + 1] = inst.x;             // x
+      iF32[offset + 2] = inst.y;             // y
+      iF32[offset + 3] = 0;                  // _pad
+      iF32[offset + 4] = inst.color[0];      // color.r
+      iF32[offset + 5] = inst.color[1];      // color.g
+      iF32[offset + 6] = inst.color[2];      // color.b
+      iF32[offset + 7] = inst.color[3];      // color.a
+      const cr = inst.clipRect ?? [-1e9, -1e9, 1e9, 1e9];
+      iF32[offset + 8] = cr[0];             // clip_rect.min_x
+      iF32[offset + 9] = cr[1];             // clip_rect.min_y
+      iF32[offset + 10] = cr[2];            // clip_rect.max_x
+      iF32[offset + 11] = cr[3];            // clip_rect.max_y
     }
-    this.device.queue.writeBuffer(this.instanceBuffer!, 0, new Float32Array(instanceBuf));
+    this.device.queue.writeBuffer(
+      this.instanceBuffer!, 0,
+      this.instanceStaging, 0,
+      count * INSTANCE_STRIDE_BYTES
+    );
 
-    // Encode render pass
+    // Single render pass, single submit
     const encoder = this.device.createCommandEncoder();
     const textureView = this.context.getCurrentTexture().createView();
 
@@ -276,23 +326,19 @@ export class SlugRenderer {
       colorAttachments: [{
         view: this.msaaTexture!.createView(),
         resolveTarget: textureView,
-        ...(clear ? {
-          clearValue: {
-            r: options.backgroundColor[0],
-            g: options.backgroundColor[1],
-            b: options.backgroundColor[2],
-            a: options.backgroundColor[3],
-          },
-          loadOp: "clear" as const,
-        } : {
-          loadOp: "load" as const,
-        }),
+        clearValue: {
+          r: options.backgroundColor[0],
+          g: options.backgroundColor[1],
+          b: options.backgroundColor[2],
+          a: options.backgroundColor[3],
+        },
+        loadOp: "clear",
         storeOp: "store",
       }],
       depthStencilAttachment: {
         view: this.depthTexture!.createView(),
         depthClearValue: 1.0,
-        depthLoadOp: clear ? "clear" as const : "load" as const,
+        depthLoadOp: "clear",
         depthStoreOp: "discard",
       },
     });
@@ -306,6 +352,7 @@ export class SlugRenderer {
   }
 
   destroy(): void {
+    this.resizeObserver?.disconnect();
     this.uniformBuffer?.destroy();
     this.instanceBuffer?.destroy();
     this.curveBuffer?.destroy();

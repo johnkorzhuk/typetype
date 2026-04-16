@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef } from "react";
+import { useState, useEffect, useRef, useCallback } from "react";
 import { useStore } from "@tanstack/react-store";
 import { sendToPlugin, onPluginMessage } from "./plugin-bridge";
 import { SlugRenderer } from "./canvas/slug-renderer";
@@ -8,11 +8,12 @@ import type { SerializedNode, PluginMessage } from "@/shared/messages";
 import type { ShapeInstance, SlugRendererOptions } from "./canvas/slug-renderer";
 import {
   sceneNodeStore,
-  createSceneNode,
+  importNodes,
   clearAllNodes,
   selectNode,
   clearSelection,
   getSelectedIds,
+  setNodePositions,
 } from "./scene/scene-node-store";
 import { hitTestPoint, screenDeltaToWorld } from "./scene/hit-testing";
 import type { RectangleSceneNode } from "./scene/types";
@@ -26,6 +27,8 @@ interface SceneShapeData {
   shapeIndex: number;
   /** Fill color [r, g, b, a] in 0-1 range */
   color: [number, number, number, number];
+  /** World-space clip rect from parent frame, or null for no clipping */
+  clipRect: [number, number, number, number] | null;
 }
 
 interface DragState {
@@ -48,16 +51,12 @@ export function App() {
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const rendererRef = useRef<SlugRenderer | null>(null);
 
-  // Pan/zoom
-  const [zoom, setZoom] = useState(1);
-  const [pan, setPan] = useState({ x: 0, y: 0 });
-  const zoomRef = useRef(zoom);
-  const panRef = useRef(pan);
-  zoomRef.current = zoom;
-  panRef.current = pan;
+  // Pan/zoom — refs for performance (no re-render on change)
+  const zoomRef = useRef(1);
+  const panRef = useRef({ x: 0, y: 0 });
 
-  // Drag state
-  const [dragState, setDragState] = useState<DragState>(EMPTY_DRAG);
+  // Drag state as ref (not React state — avoids re-renders during drag)
+  const dragRef = useRef<DragState>(EMPTY_DRAG);
   const isSpaceHeld = useRef(false);
 
   // GPU data: maps scene node IDs to GPU shape indices + colors
@@ -65,9 +64,21 @@ export function App() {
   const gpuDataRef = useRef<GPUShapeData | null>(null);
   const contentBoundsRef = useRef<{ minX: number; minY: number; maxX: number; maxY: number } | null>(null);
 
-  // Scene store subscription for re-rendering
+  // Scene store subscription — only for toolbar display and triggering renders
   const sceneState = useStore(sceneNodeStore);
   const nodeCount = sceneState.nodes.size;
+
+  // RAF render loop — dirty flag ensures at most one render per display frame
+  const dirtyRef = useRef(false);
+  const rafRef = useRef<number | null>(null);
+
+  // Force re-render of toolbar (zoom display) without triggering GPU render
+  const [toolbarZoom, setToolbarZoom] = useState(100);
+
+  // Mark scene as dirty whenever store changes
+  useEffect(() => {
+    dirtyRef.current = true;
+  }, [sceneState]);
 
   // ---- WebGPU init ----
   useEffect(() => {
@@ -114,34 +125,59 @@ export function App() {
       vertices?: Array<{ x: number; y: number }>;
       segments?: Array<{ start: number; end: number; tangentStart: { x: number; y: number }; tangentEnd: { x: number; y: number } }>;
       paths?: Array<{ data: string }>;
+      transform?: [[number, number, number], [number, number, number]];
     }> = [];
     const nodeIds: string[] = [];
     const nodeColors: Array<[number, number, number, number]> = [];
     const nodePositions: Array<{ x: number; y: number; w: number; h: number }> = [];
+    const nodeClipRects: Array<[number, number, number, number] | null> = [];
 
-    function collectShapes(node: SerializedNode) {
+    function collectShapes(node: SerializedNode, clipRect: [number, number, number, number] | null = null) {
       if (node.kind === "shape") {
         const geom = node.geometry;
         if (geom.type === "vector-network" || geom.type === "svg-paths") {
+          const t = node.transform.absoluteTransform;
           shapes.push(
             geom.type === "vector-network"
-              ? { type: "vector-network", vertices: geom.vertices, segments: geom.segments }
-              : { type: "svg-paths", paths: geom.paths }
+              ? { type: "vector-network", vertices: geom.vertices, segments: geom.segments, transform: t }
+              : { type: "svg-paths", paths: geom.paths, transform: t }
           );
           nodeIds.push(node.id);
-          nodePositions.push({ x: node.transform.x, y: node.transform.y, w: node.transform.width, h: node.transform.height });
+          nodePositions.push({ x: 0, y: 0, w: node.transform.width, h: node.transform.height });
+          nodeClipRects.push(clipRect);
 
-          // Extract fill color
           const fill = node.fills[0];
           if (fill && fill.type === "SOLID" && fill.color) {
             nodeColors.push([fill.color.r, fill.color.g, fill.color.b, fill.opacity ?? 1]);
           } else {
-            nodeColors.push([0.8, 0.8, 0.8, 1]); // default gray
+            nodeColors.push([0.8, 0.8, 0.8, 1]);
           }
         }
       } else if (node.kind === "frame" || node.kind === "group") {
+        let childClip = clipRect;
+
+        // Frame clipsContent
+        if (node.kind === "frame" && node.clipsContent) {
+          const ft = node.transform.absoluteTransform;
+          const fx = ft[0][2];
+          const fy = ft[1][2];
+          const newClip: [number, number, number, number] = [fx, fy, fx + node.transform.width, fy + node.transform.height];
+          childClip = childClip
+            ? [Math.max(childClip[0], newClip[0]), Math.max(childClip[1], newClip[1]), Math.min(childClip[2], newClip[2]), Math.min(childClip[3], newClip[3])]
+            : newClip;
+        }
+
+        // Group with mask child
+        if (node.kind === "group" && node.maskBounds) {
+          const mb = node.maskBounds;
+          const newClip: [number, number, number, number] = [mb.x, mb.y, mb.x + mb.width, mb.y + mb.height];
+          childClip = childClip
+            ? [Math.max(childClip[0], newClip[0]), Math.max(childClip[1], newClip[1]), Math.min(childClip[2], newClip[2]), Math.min(childClip[3], newClip[3])]
+            : newClip;
+        }
+
         for (const child of node.children) {
-          collectShapes(child);
+          collectShapes(child, childClip);
         }
       }
     }
@@ -156,17 +192,23 @@ export function App() {
     gpuDataRef.current = gpuData;
     renderer.uploadShapes(gpuData);
 
-    // Create scene nodes and map shape indices
+    // Batch create all scene nodes in one atomic store update
+    // Use geometry bbox for bounds since transform is baked into geometry
+    const sceneNodes: RectangleSceneNode[] = [];
     for (let i = 0; i < nodeIds.length; i++) {
       const id = nodeIds[i]!;
-      const pos = nodePositions[i]!;
       const color = nodeColors[i]!;
+      const view = new DataView(gpuData.glyphData.buffer, i * 48);
+      const bboxMinX = view.getFloat32(24, true);
+      const bboxMinY = view.getFloat32(28, true);
+      const bboxMaxX = view.getFloat32(32, true);
+      const bboxMaxY = view.getFloat32(36, true);
 
-      createSceneNode({
+      sceneNodes.push({
         id,
         type: "RECTANGLE",
         name: `Shape ${i}`,
-        bounds: { x: pos.x, y: pos.y, width: pos.w, height: pos.h },
+        bounds: { x: bboxMinX, y: bboxMinY, width: bboxMaxX - bboxMinX, height: bboxMaxY - bboxMinY },
         scaleX: 1,
         scaleY: 1,
         boundsMirroredX: false,
@@ -178,12 +220,13 @@ export function App() {
         locked: false,
         parentId: null,
         fill: color,
-      } satisfies RectangleSceneNode);
+      });
 
-      shapeDataMap.current.set(id, { shapeIndex: i, color });
+      shapeDataMap.current.set(id, { shapeIndex: i, color, clipRect: nodeClipRects[i] ?? null });
     }
+    importNodes(sceneNodes);
 
-    // Compute content bounds (in world space after shader's bbox Y-negation)
+    // Compute content bounds
     let minX = Infinity, minY = Infinity, maxX = -Infinity, maxY = -Infinity;
     for (let i = 0; i < gpuData.shapeCount; i++) {
       const view = new DataView(gpuData.glyphData.buffer, i * 48);
@@ -194,66 +237,73 @@ export function App() {
       const pos = nodePositions[i]!;
       minX = Math.min(minX, pos.x + bboxMinX);
       maxX = Math.max(maxX, pos.x + bboxMaxX);
-      // Shader negates bbox Y
-      minY = Math.min(minY, pos.y - bboxMaxY);
-      maxY = Math.max(maxY, pos.y - bboxMinY);
+      minY = Math.min(minY, pos.y + bboxMinY);
+      maxY = Math.max(maxY, pos.y + bboxMaxY);
     }
     contentBoundsRef.current = { minX, minY, maxX, maxY };
 
     // Reset view
-    setZoom(1);
-    setPan({ x: 0, y: 0 });
+    zoomRef.current = 1;
+    panRef.current = { x: 0, y: 0 };
+    setToolbarZoom(100);
+    dirtyRef.current = true;
   }
 
-  // ---- Render loop ----
-  useEffect(() => {
+  // ---- RAF render loop ----
+  const renderScene = useCallback(() => {
     const renderer = rendererRef.current;
     const gpuData = gpuDataRef.current;
-    if (!renderer || !gpuData || nodeCount === 0) return;
+    const state = sceneNodeStore.state;
 
-    // Group shapes by color for multi-pass rendering
-    const colorGroups = new Map<string, { color: [number, number, number, number]; instances: ShapeInstance[] }>();
+    if (!renderer || !gpuData || state.nodes.size === 0) return;
 
+    // Build flat instances array with per-instance color (single draw call)
+    const instances: ShapeInstance[] = [];
     for (const [id, data] of shapeDataMap.current) {
-      const node = sceneState.nodes.get(id);
+      const node = state.nodes.get(id);
       if (!node) continue;
-
-      const colorKey = data.color.join(",");
-      let group = colorGroups.get(colorKey);
-      if (!group) {
-        group = { color: data.color, instances: [] };
-        colorGroups.set(colorKey, group);
-      }
-      group.instances.push({
+      instances.push({
         shapeIndex: data.shapeIndex,
-        x: node.bounds.x,
-        y: node.bounds.y,
+        x: 0,
+        y: 0,
+        color: data.color,
+        clipRect: data.clipRect ?? undefined,
       });
     }
 
-    const cb = contentBoundsRef.current;
-    const nodeCenterY = cb ? (cb.minY + cb.maxY) / 2 : 0;
+    if (instances.length === 0) return;
 
-    const baseOptions: Omit<SlugRendererOptions, "color"> = {
+    const cb = contentBoundsRef.current;
+
+    const options: SlugRendererOptions = {
       zoom: zoomRef.current,
       panX: panRef.current.x,
       panY: panRef.current.y,
       backgroundColor: [0.12, 0.12, 0.12, 1],
       contentBounds: cb ?? undefined,
-      nodeScaleY: -1,
-      nodeCenterY,
+      nodeScaleY: 1,
+      nodeCenterY: 0,
     };
 
-    let isFirst = true;
-    for (const group of colorGroups.values()) {
-      renderer.render(
-        group.instances,
-        { ...baseOptions, color: group.color },
-        isFirst
-      );
-      isFirst = false;
+    renderer.render(instances, options);
+  }, []);
+
+  // Start RAF loop
+  useEffect(() => {
+    function tick() {
+      if (dirtyRef.current) {
+        dirtyRef.current = false;
+        renderScene();
+      }
+      rafRef.current = requestAnimationFrame(tick);
     }
-  }, [sceneState, zoom, pan, nodeCount]);
+    rafRef.current = requestAnimationFrame(tick);
+    return () => {
+      if (rafRef.current !== null) {
+        cancelAnimationFrame(rafRef.current);
+      }
+    };
+  }, [renderScene]);
 
   // ---- Wheel: pan + zoom ----
   useEffect(() => {
@@ -268,24 +318,23 @@ export function App() {
       const mouseY = (e.clientY - rect.top) * dpr;
 
       if (e.ctrlKey || e.metaKey) {
-        // Zoom toward cursor
         const factor = Math.exp(-e.deltaY * 0.002);
         const oldZoom = zoomRef.current;
         const newZoom = Math.max(0.01, Math.min(256, oldZoom * factor));
-        const newPan = {
+        panRef.current = {
           x: panRef.current.x + mouseX * (1 / newZoom - 1 / oldZoom),
           y: panRef.current.y + mouseY * (1 / newZoom - 1 / oldZoom),
         };
-        setZoom(newZoom);
-        setPan(newPan);
+        zoomRef.current = newZoom;
+        setToolbarZoom(Math.round(newZoom * 100));
       } else {
-        // Pan
         const speed = (2.0 * dpr) / zoomRef.current;
-        setPan({
+        panRef.current = {
           x: panRef.current.x - e.deltaX * speed,
           y: panRef.current.y - e.deltaY * speed,
-        });
+        };
       }
+      dirtyRef.current = true;
     }
 
     canvas.addEventListener("wheel", handleWheel, { passive: false });
@@ -320,12 +369,12 @@ export function App() {
 
     // Pan mode (spacebar held)
     if (isSpaceHeld.current) {
-      setDragState({
+      dragRef.current = {
         type: "pan",
         startMouse: { x: e.clientX, y: e.clientY },
         startPositions: new Map(),
         hasMoved: false,
-      });
+      };
       canvasRef.current?.setPointerCapture(e.pointerId);
       return;
     }
@@ -338,7 +387,6 @@ export function App() {
     const hitNode = hitTestPoint(screenX, screenY, zoomRef.current, panRef.current, dpr, 5000);
 
     if (hitNode) {
-      // Select and prepare for drag
       if (!e.shiftKey) {
         const selectedArr = getSelectedIds();
         if (!selectedArr.includes(hitNode.id)) {
@@ -351,22 +399,22 @@ export function App() {
       // Capture start positions for all selected nodes
       const startPositions = new Map<string, { x: number; y: number }>();
       const selectedArr = getSelectedIds();
+      const state = sceneNodeStore.state;
       for (const id of selectedArr) {
-        const node = sceneState.nodes.get(id);
+        const node = state.nodes.get(id);
         if (node) {
           startPositions.set(id, { x: node.bounds.x, y: node.bounds.y });
         }
       }
 
-      setDragState({
+      dragRef.current = {
         type: "move",
         startMouse: { x: e.clientX, y: e.clientY },
         startPositions,
         hasMoved: false,
-      });
+      };
       canvasRef.current?.setPointerCapture(e.pointerId);
     } else {
-      // Clicked empty space
       if (!e.shiftKey) {
         clearSelection();
       }
@@ -374,55 +422,45 @@ export function App() {
   }
 
   function handlePointerMove(e: React.PointerEvent<HTMLCanvasElement>) {
-    if (dragState.type === "none") return;
+    const drag = dragRef.current;
+    if (drag.type === "none") return;
 
     const dpr = window.devicePixelRatio || 1;
-    const dx = e.clientX - dragState.startMouse.x;
-    const dy = e.clientY - dragState.startMouse.y;
-    const hasMoved = dragState.hasMoved || Math.abs(dx) > DRAG_THRESHOLD || Math.abs(dy) > DRAG_THRESHOLD;
+    const dx = e.clientX - drag.startMouse.x;
+    const dy = e.clientY - drag.startMouse.y;
+    const hasMoved = drag.hasMoved || Math.abs(dx) > DRAG_THRESHOLD || Math.abs(dy) > DRAG_THRESHOLD;
 
-    if (dragState.type === "pan") {
+    if (drag.type === "pan") {
       const panSpeed = (1.25 * dpr) / zoomRef.current;
-      setPan({
+      panRef.current = {
         x: panRef.current.x + e.movementX * panSpeed,
         y: panRef.current.y + e.movementY * panSpeed,
-      });
-      setDragState((prev) => ({ ...prev, hasMoved: true }));
+      };
+      dragRef.current = { ...drag, hasMoved: true };
+      dirtyRef.current = true;
       return;
     }
 
-    if (dragState.type === "move" && hasMoved) {
+    if (drag.type === "move" && hasMoved) {
       // Compute world delta from total mouse movement
       const worldDelta = screenDeltaToWorld(dx, dy, zoomRef.current, dpr);
 
-      for (const [id, startPos] of dragState.startPositions) {
-        const node = sceneState.nodes.get(id);
-        if (!node) continue;
-
-        // Update position directly (avoid moveNodes which uses deltas)
-        sceneNodeStore.setState((state) => {
-          const nodes = new Map(state.nodes);
-          const existing = nodes.get(id);
-          if (existing) {
-            nodes.set(id, {
-              ...existing,
-              bounds: {
-                ...existing.bounds,
-                x: startPos.x + worldDelta.x,
-                y: startPos.y + worldDelta.y,
-              },
-            });
-          }
-          return { ...state, nodes };
+      // Batch update all selected node positions in a single store update
+      const positions = new Map<string, { x: number; y: number }>();
+      for (const [id, startPos] of drag.startPositions) {
+        positions.set(id, {
+          x: startPos.x + worldDelta.x,
+          y: startPos.y + worldDelta.y,
         });
       }
+      setNodePositions(positions);
 
-      setDragState((prev) => ({ ...prev, hasMoved: true }));
+      dragRef.current = { ...drag, hasMoved: true };
     }
   }
 
   function handlePointerUp() {
-    setDragState(EMPTY_DRAG);
+    dragRef.current = EMPTY_DRAG;
   }
 
   // ---- Import handler ----
@@ -432,11 +470,11 @@ export function App() {
   }
 
   // ---- Cursor ----
+  const drag = dragRef.current;
   let cursor = "default";
-  if (isSpaceHeld.current || dragState.type === "pan") cursor = dragState.type === "pan" ? "grabbing" : "grab";
-  else if (dragState.type === "move" && dragState.hasMoved) cursor = "move";
+  if (isSpaceHeld.current || drag.type === "pan") cursor = drag.type === "pan" ? "grabbing" : "grab";
+  else if (drag.type === "move" && drag.hasMoved) cursor = "move";
 
-  const zoomPercent = Math.round(zoom * 100);
   const selectedCount = sceneState.selectedIds.size;
 
   return (
@@ -450,7 +488,7 @@ export function App() {
           </span>
           {nodeCount > 0 && (
             <span style={{ color: "#93c5fd", fontSize: 11 }}>
-              {zoomPercent}% · {nodeCount} shape{nodeCount !== 1 ? "s" : ""}
+              {toolbarZoom}% · {nodeCount} shape{nodeCount !== 1 ? "s" : ""}
               {selectedCount > 0 ? ` · ${selectedCount} selected` : ""}
             </span>
           )}

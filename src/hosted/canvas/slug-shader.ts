@@ -22,7 +22,7 @@ struct Uniforms {
   font_size: f32,
   // Units per em from font
   units_per_em: f32,
-  // Text color
+  // Text color (fallback, overridden by per-instance color)
   color: vec4<f32>,
   // Background color (for blending)
   bg_color: vec4<f32>,
@@ -49,6 +49,10 @@ struct GlyphInstance {
   y: f32,
   // Padding for alignment
   _pad: f32,
+  // Per-instance color (RGBA, 0-1)
+  color: vec4<f32>,
+  // World-space clip rect (minX, minY, maxX, maxY)
+  clip_rect: vec4<f32>,
 }
 
 struct GlyphData {
@@ -100,6 +104,12 @@ struct VertexOutput {
   @location(0) uv: vec2<f32>,
   // Glyph index in instances array
   @location(1) @interpolate(flat) glyph_index: u32,
+  // Per-instance color passed through from vertex
+  @location(2) @interpolate(flat) instance_color: vec4<f32>,
+  // World-space clip rect (minX, minY, maxX, maxY)
+  @location(3) @interpolate(flat) clip_rect: vec4<f32>,
+  // World-space position for clip testing
+  @location(4) world_pos: vec2<f32>,
 }
 
 // ============================================================================
@@ -134,36 +144,36 @@ fn vs_main(
 
   // Calculate quad corners (2 triangles = 6 vertices per glyph)
   // Vertex order: 0-1-2, 2-1-3 (counter-clockwise)
-  // Note: We flip Y by using -bbox_max.y for top and -bbox_min.y for bottom
-  // This converts from font space (Y up) to screen space (Y down)
+  // Figma geometry is Y-down (screen space), so no Y-flip needed.
+  // UV maps directly: (0,0) = bbox_min (top-left), (1,1) = bbox_max (bottom-right)
   var local_pos: vec2<f32>;
   var uv: vec2<f32>;
 
   let quad_index = vertex_index % 6u;
   switch quad_index {
-    case 0u: { // Screen top-left (font bottom-left -> flip Y)
-      local_pos = vec2<f32>(bbox_min.x, -bbox_max.y);
+    case 0u: { // Top-left
+      local_pos = vec2<f32>(bbox_min.x, bbox_min.y);
+      uv = vec2<f32>(0.0, 0.0);
+    }
+    case 1u: { // Top-right
+      local_pos = vec2<f32>(bbox_max.x, bbox_min.y);
+      uv = vec2<f32>(1.0, 0.0);
+    }
+    case 2u: { // Bottom-left
+      local_pos = vec2<f32>(bbox_min.x, bbox_max.y);
       uv = vec2<f32>(0.0, 1.0);
     }
-    case 1u: { // Screen top-right (font bottom-right -> flip Y)
-      local_pos = vec2<f32>(bbox_max.x, -bbox_max.y);
-      uv = vec2<f32>(1.0, 1.0);
+    case 3u: { // Bottom-left (second triangle)
+      local_pos = vec2<f32>(bbox_min.x, bbox_max.y);
+      uv = vec2<f32>(0.0, 1.0);
     }
-    case 2u: { // Screen bottom-left (font top-left -> flip Y)
-      local_pos = vec2<f32>(bbox_min.x, -bbox_min.y);
-      uv = vec2<f32>(0.0, 0.0);
-    }
-    case 3u: { // Screen bottom-left (duplicate for second triangle)
-      local_pos = vec2<f32>(bbox_min.x, -bbox_min.y);
-      uv = vec2<f32>(0.0, 0.0);
-    }
-    case 4u: { // Screen top-right (duplicate for second triangle)
-      local_pos = vec2<f32>(bbox_max.x, -bbox_max.y);
-      uv = vec2<f32>(1.0, 1.0);
-    }
-    case 5u: { // Screen bottom-right (font top-right -> flip Y)
-      local_pos = vec2<f32>(bbox_max.x, -bbox_min.y);
+    case 4u: { // Top-right (second triangle)
+      local_pos = vec2<f32>(bbox_max.x, bbox_min.y);
       uv = vec2<f32>(1.0, 0.0);
+    }
+    case 5u: { // Bottom-right
+      local_pos = vec2<f32>(bbox_max.x, bbox_max.y);
+      uv = vec2<f32>(1.0, 1.0);
     }
     default: {
       local_pos = vec2<f32>(0.0, 0.0);
@@ -251,6 +261,9 @@ fn vs_main(
   output.position = clip_pos;
   output.uv = uv;
   output.glyph_index = instance_index;
+  output.instance_color = instance.color;
+  output.clip_rect = instance.clip_rect;
+  output.world_pos = world_pos;
 
   return output;
 }
@@ -358,27 +371,45 @@ fn test_curve_intersection_horizontal(
 }
 
 // Count winding number for a glyph at the given position
+// Uses horizontal band acceleration when bands are available (O(sqrt(n)) vs O(n))
 fn compute_winding_number(
   glyph: GlyphData,
   pos: vec2<f32>,
 ) -> i32 {
   var winding = 0;
 
-  // Test all curves in the glyph
-  for (var i = 0u; i < glyph.curve_count; i++) {
-    let curve = curves[glyph.curve_offset + i];
-    winding += test_curve_intersection_horizontal(curve, pos.x, pos.y);
+  // Use band acceleration if bands are available
+  if glyph.h_band_count > 0u {
+    let bbox_height = glyph.bbox_max_y - glyph.bbox_min_y;
+    if bbox_height <= 0.0 {
+      return 0;
+    }
+    let band_height = bbox_height / f32(glyph.h_band_count);
+    let band_f = (pos.y - glyph.bbox_min_y) / band_height;
+    let band_idx = clamp(u32(floor(band_f)), 0u, glyph.h_band_count - 1u);
+    let band = bands[glyph.h_band_offset + band_idx];
+
+    // Iterate only curves in this band using forward indices
+    // Forward indices are stored first, then reverse indices (each band.curve_count entries)
+    for (var i = 0u; i < band.curve_count; i++) {
+      let curve_local_idx = band_indices[band.data_offset + i];
+      let curve = curves[glyph.curve_offset + curve_local_idx];
+      winding += test_curve_intersection_horizontal(curve, pos.x, pos.y);
+    }
+  } else {
+    // Fallback: test all curves (no bands available)
+    for (var i = 0u; i < glyph.curve_count; i++) {
+      let curve = curves[glyph.curve_offset + i];
+      winding += test_curve_intersection_horizontal(curve, pos.x, pos.y);
+    }
   }
 
   return winding;
 }
 
 // Compute minimum distance from pixel to glyph boundary using ray intersections.
-// Uses the EXACT SAME horizontal ray solve as the winding number computation —
-// same solve_quadratic, same t-range checks, same bbox checks.
-// Returns the closest x-distance from any valid ray-curve crossing, in em-space.
-// This replaces the broken 8-sample point_to_curve_distance that failed at
-// extreme perspective minification.
+// Uses band acceleration to only test curves in the relevant band.
+// Returns the closest distance in pixel units.
 fn compute_min_curve_distance(
   glyph: GlyphData,
   pos: vec2<f32>,
@@ -386,59 +417,89 @@ fn compute_min_curve_distance(
 ) -> f32 {
   var min_dist_px: f32 = 100000.0;
 
-  for (var i = 0u; i < glyph.curve_count; i++) {
-    let curve = curves[glyph.curve_offset + i];
+  // Use band acceleration if bands are available
+  if glyph.h_band_count > 0u {
+    let bbox_height = glyph.bbox_max_y - glyph.bbox_min_y;
+    if bbox_height <= 0.0 {
+      return min_dist_px;
+    }
+    let band_height = bbox_height / f32(glyph.h_band_count);
+    let band_f = (pos.y - glyph.bbox_min_y) / band_height;
+    let band_idx = clamp(u32(floor(band_f)), 0u, glyph.h_band_count - 1u);
+    let band = bands[glyph.h_band_offset + band_idx];
 
-    let p1x = curve.p1_x;
-    let p1y = curve.p1_y;
-    let p2x = curve.p2_x;
-    let p2y = curve.p2_y;
-    let p3x = curve.p3_x;
-    let p3y = curve.p3_y;
+    for (var i = 0u; i < band.curve_count; i++) {
+      let curve_local_idx = band_indices[band.data_offset + i];
+      min_dist_px = min(min_dist_px, curve_distance_rays(glyph, curve_local_idx, pos, ems_per_pixel));
+    }
+  } else {
+    for (var i = 0u; i < glyph.curve_count; i++) {
+      min_dist_px = min(min_dist_px, curve_distance_rays(glyph, i, pos, ems_per_pixel));
+    }
+  }
 
-    // --- Horizontal ray: solve y(t) = pos.y, measure x-distance ---
-    let min_y = min(min(p1y, p2y), p3y);
-    let max_y = max(max(p1y, p2y), p3y);
-    if pos.y >= min_y && pos.y <= max_y {
-      let ay = p1y - 2.0 * p2y + p3y;
-      let by = 2.0 * (p2y - p1y);
-      let cy = p1y - pos.y;
+  return min_dist_px;
+}
 
-      var roots: array<f32, 2>;
-      let num_roots = solve_quadratic(ay, by, cy, &roots);
+// Distance from a single curve to a point using horizontal + vertical ray tests
+fn curve_distance_rays(
+  glyph: GlyphData,
+  curve_idx: u32,
+  pos: vec2<f32>,
+  ems_per_pixel: vec2<f32>,
+) -> f32 {
+  let curve = curves[glyph.curve_offset + curve_idx];
+  var min_dist_px: f32 = 100000.0;
 
-      for (var j = 0u; j < num_roots; j++) {
-        let t = roots[j];
-        if t < 0.0 || t >= 1.0 { continue; }
-        let mt = 1.0 - t;
-        let x = mt * mt * p1x + 2.0 * mt * t * p2x + t * t * p3x;
-        let dx_px = abs(x - pos.x) / max(ems_per_pixel.x, 0.0001);
-        if dx_px < min_dist_px {
-          min_dist_px = dx_px;
-        }
+  let p1x = curve.p1_x;
+  let p1y = curve.p1_y;
+  let p2x = curve.p2_x;
+  let p2y = curve.p2_y;
+  let p3x = curve.p3_x;
+  let p3y = curve.p3_y;
+
+  // --- Horizontal ray: solve y(t) = pos.y, measure x-distance ---
+  let min_y = min(min(p1y, p2y), p3y);
+  let max_y = max(max(p1y, p2y), p3y);
+  if pos.y >= min_y && pos.y <= max_y {
+    let ay = p1y - 2.0 * p2y + p3y;
+    let by = 2.0 * (p2y - p1y);
+    let cy = p1y - pos.y;
+
+    var roots: array<f32, 2>;
+    let num_roots = solve_quadratic(ay, by, cy, &roots);
+
+    for (var j = 0u; j < num_roots; j++) {
+      let t = roots[j];
+      if t < 0.0 || t >= 1.0 { continue; }
+      let mt = 1.0 - t;
+      let x = mt * mt * p1x + 2.0 * mt * t * p2x + t * t * p3x;
+      let dx_px = abs(x - pos.x) / max(ems_per_pixel.x, 0.0001);
+      if dx_px < min_dist_px {
+        min_dist_px = dx_px;
       }
     }
+  }
 
-    // --- Vertical ray: solve x(t) = pos.x, measure y-distance ---
-    let min_x = min(min(p1x, p2x), p3x);
-    let max_x = max(max(p1x, p2x), p3x);
-    if pos.x >= min_x && pos.x <= max_x {
-      let ax = p1x - 2.0 * p2x + p3x;
-      let bx = 2.0 * (p2x - p1x);
-      let cx = p1x - pos.x;
+  // --- Vertical ray: solve x(t) = pos.x, measure y-distance ---
+  let min_x = min(min(p1x, p2x), p3x);
+  let max_x = max(max(p1x, p2x), p3x);
+  if pos.x >= min_x && pos.x <= max_x {
+    let ax = p1x - 2.0 * p2x + p3x;
+    let bx = 2.0 * (p2x - p1x);
+    let cx = p1x - pos.x;
 
-      var roots: array<f32, 2>;
-      let num_roots = solve_quadratic(ax, bx, cx, &roots);
+    var roots: array<f32, 2>;
+    let num_roots = solve_quadratic(ax, bx, cx, &roots);
 
-      for (var j = 0u; j < num_roots; j++) {
-        let t = roots[j];
-        if t < 0.0 || t >= 1.0 { continue; }
-        let mt = 1.0 - t;
-        let y = mt * mt * p1y + 2.0 * mt * t * p2y + t * t * p3y;
-        let dy_px = abs(y - pos.y) / max(ems_per_pixel.y, 0.0001);
-        if dy_px < min_dist_px {
-          min_dist_px = dy_px;
-        }
+    for (var j = 0u; j < num_roots; j++) {
+      let t = roots[j];
+      if t < 0.0 || t >= 1.0 { continue; }
+      let mt = 1.0 - t;
+      let y = mt * mt * p1y + 2.0 * mt * t * p2y + t * t * p3y;
+      let dy_px = abs(y - pos.y) / max(ems_per_pixel.y, 0.0001);
+      if dy_px < min_dist_px {
+        min_dist_px = dy_px;
       }
     }
   }
@@ -478,6 +539,13 @@ fn compute_coverage_loopblinn(
 
 @fragment
 fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
+  // Clip to parent frame bounds
+  let wp = input.world_pos;
+  let cr = input.clip_rect;
+  if wp.x < cr.x || wp.x > cr.z || wp.y < cr.y || wp.y > cr.w {
+    discard;
+  }
+
   let instance = glyph_instances[input.glyph_index];
   let glyph = glyph_data[instance.glyph_id];
 
@@ -499,8 +567,8 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
     discard;
   }
 
-  // Blend text color with coverage
-  var color = uniforms.color;
+  // Use per-instance color
+  var color = input.instance_color;
   color.a *= coverage;
 
   return color;
@@ -640,6 +708,7 @@ struct GlyphInstance {
   x: f32,
   y: f32,
   _pad: f32,
+  color: vec4<f32>,
 }
 
 struct GlyphData {
@@ -670,6 +739,7 @@ struct VertexOutput {
   @builtin(position) position: vec4<f32>,
   @location(0) uv: vec2<f32>,
   @location(1) @interpolate(flat) glyph_index: u32,
+  @location(2) @interpolate(flat) instance_color: vec4<f32>,
 }
 
 @group(0) @binding(0) var<uniform> uniforms: Uniforms;
@@ -732,6 +802,7 @@ fn vs_main(
   output.position = clip_pos;
   output.uv = uv;
   output.glyph_index = instance_index;
+  output.instance_color = instance.color;
   return output;
 }
 
@@ -910,25 +981,14 @@ fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
   let dpos_dx = dpdx(pos);
   let dpos_dy = dpdy(pos);
 
-  // DEBUG: Calculate distance to curves for stroke visualization
-  let glyph_dist = compute_min_curve_distance(glyph, pos);
-  let glyph_units_per_pixel = (length(dpos_dx) + length(dpos_dy)) * 0.5;
-  let pixel_dist = glyph_dist / max(glyph_units_per_pixel, 0.0001);
-
-  // DEBUG: Show red stroke on curves (within 2 pixels of any curve)
-  let stroke_width = 2.0;
-  if pixel_dist < stroke_width {
-    let stroke_alpha = clamp(1.0 - pixel_dist / stroke_width, 0.0, 1.0);
-    return vec4<f32>(1.0, 0.0, 0.0, stroke_alpha);
-  }
-
   let coverage = compute_coverage_loopblinn(glyph, pos, dpos_dx, dpos_dy);
 
   if coverage < 0.001 {
     discard;
   }
 
-  var color = uniforms.color;
+  // Use per-instance color
+  var color = input.instance_color;
   color.a *= coverage;
   return color;
 }
