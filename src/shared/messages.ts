@@ -134,6 +134,7 @@ export type PluginMessage =
 // --- Messages: UI → Sandbox ---
 
 export type UIMessage =
+  | { type: "ui-ready" }
   | { type: "import-selection" }
   | { type: "request-image"; hash: string }
   | { type: "write-back"; nodes: SerializedNode[] };

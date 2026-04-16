@@ -1,6 +1,6 @@
 import { useState, useEffect, useRef, useCallback } from "react";
 import { useStore } from "@tanstack/react-store";
-import { onPluginMessage } from "./plugin-bridge";
+import { sendToPlugin, onPluginMessage } from "./plugin-bridge";
 import { SlugRenderer } from "./canvas/slug-renderer";
 import { processGeometryForGPU } from "./canvas/path-to-quadratic";
 import type { GPUShapeData } from "./canvas/path-to-quadratic";
@@ -94,7 +94,7 @@ export function App() {
   useEffect(() => {
     let pendingNodes: SerializedNode[] = [];
 
-    return onPluginMessage((msg: PluginMessage) => {
+    const cleanup = onPluginMessage((msg: PluginMessage) => {
       switch (msg.type) {
         case "selection-node":
           pendingNodes.push(msg.node);
@@ -105,6 +105,11 @@ export function App() {
           break;
       }
     });
+
+    // Tell the plugin we're ready to receive data
+    sendToPlugin({ type: "ui-ready" });
+
+    return cleanup;
   }, []);
 
   // ---- Process imported Figma nodes → scene store + GPU data ----
