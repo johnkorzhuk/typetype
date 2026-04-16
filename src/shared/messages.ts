@@ -97,6 +97,8 @@ export interface SerializedGroupNode {
   name: string;
   transform: NodeTransform;
   children: SerializedNode[];
+  /** World-space bounds of the mask child, if any */
+  maskBounds?: { x: number; y: number; width: number; height: number };
 }
 
 export interface SerializedImageNode {

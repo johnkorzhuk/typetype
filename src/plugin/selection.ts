@@ -275,8 +275,16 @@ async function serializeNode(node: SceneNode): Promise<SerializedNode | null> {
     }
 
     case "GROUP": {
+      // Detect mask child — in Figma, a child with isMask clips its siblings
+      let maskBounds: { x: number; y: number; width: number; height: number } | undefined;
       const children: SerializedNode[] = [];
       for (const child of node.children) {
+        if ("isMask" in child && (child as SceneNode & { isMask: boolean }).isMask) {
+          // Use mask child's absolute bounds as clip rect, skip serializing it
+          const at = child.absoluteTransform;
+          maskBounds = { x: at[0]![2]!, y: at[1]![2]!, width: child.width, height: child.height };
+          continue;
+        }
         const serialized = await serializeNode(child);
         if (serialized) children.push(serialized);
       }
@@ -287,6 +295,7 @@ async function serializeNode(node: SceneNode): Promise<SerializedNode | null> {
         name: node.name,
         transform,
         children,
+        maskBounds,
       } satisfies SerializedGroupNode;
     }
 

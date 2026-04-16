@@ -32,11 +32,13 @@ export interface ShapeInstance {
   y: number;
   /** Per-instance color [r, g, b, a] in 0-1 range */
   color: [number, number, number, number];
+  /** World-space clip rect [minX, minY, maxX, maxY]. Pixels outside are discarded. */
+  clipRect?: [number, number, number, number];
 }
 
-// Instance stride: 32 bytes (glyph_id u32, x f32, y f32, _pad f32, color vec4<f32>)
-const INSTANCE_STRIDE_BYTES = 32;
-const INSTANCE_STRIDE_F32 = 8;
+// Instance stride: 48 bytes (glyph_id u32, x f32, y f32, _pad f32, color vec4<f32>, clip_rect vec4<f32>)
+const INSTANCE_STRIDE_BYTES = 48;
+const INSTANCE_STRIDE_F32 = 12;
 
 export class SlugRenderer {
   private device: GPUDevice;
@@ -108,7 +110,13 @@ export class SlugRenderer {
       fragment: {
         module: shaderModule,
         entryPoint: "fs_main",
-        targets: [{ format: this.canvasFormat }],
+        targets: [{
+          format: this.canvasFormat,
+          blend: {
+            color: { srcFactor: "src-alpha", dstFactor: "one-minus-src-alpha" },
+            alpha: { srcFactor: "one", dstFactor: "one-minus-src-alpha" },
+          },
+        }],
       },
       primitive: {
         topology: "triangle-list",
@@ -298,6 +306,11 @@ export class SlugRenderer {
       iF32[offset + 5] = inst.color[1];      // color.g
       iF32[offset + 6] = inst.color[2];      // color.b
       iF32[offset + 7] = inst.color[3];      // color.a
+      const cr = inst.clipRect ?? [-1e9, -1e9, 1e9, 1e9];
+      iF32[offset + 8] = cr[0];             // clip_rect.min_x
+      iF32[offset + 9] = cr[1];             // clip_rect.min_y
+      iF32[offset + 10] = cr[2];            // clip_rect.max_x
+      iF32[offset + 11] = cr[3];            // clip_rect.max_y
     }
     this.device.queue.writeBuffer(
       this.instanceBuffer!, 0,

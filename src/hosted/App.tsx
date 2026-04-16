@@ -27,6 +27,8 @@ interface SceneShapeData {
   shapeIndex: number;
   /** Fill color [r, g, b, a] in 0-1 range */
   color: [number, number, number, number];
+  /** World-space clip rect from parent frame, or null for no clipping */
+  clipRect: [number, number, number, number] | null;
 }
 
 interface DragState {
@@ -123,22 +125,26 @@ export function App() {
       vertices?: Array<{ x: number; y: number }>;
       segments?: Array<{ start: number; end: number; tangentStart: { x: number; y: number }; tangentEnd: { x: number; y: number } }>;
       paths?: Array<{ data: string }>;
+      transform?: [[number, number, number], [number, number, number]];
     }> = [];
     const nodeIds: string[] = [];
     const nodeColors: Array<[number, number, number, number]> = [];
     const nodePositions: Array<{ x: number; y: number; w: number; h: number }> = [];
+    const nodeClipRects: Array<[number, number, number, number] | null> = [];
 
-    function collectShapes(node: SerializedNode) {
+    function collectShapes(node: SerializedNode, clipRect: [number, number, number, number] | null = null) {
       if (node.kind === "shape") {
         const geom = node.geometry;
         if (geom.type === "vector-network" || geom.type === "svg-paths") {
+          const t = node.transform.absoluteTransform;
           shapes.push(
             geom.type === "vector-network"
-              ? { type: "vector-network", vertices: geom.vertices, segments: geom.segments }
-              : { type: "svg-paths", paths: geom.paths }
+              ? { type: "vector-network", vertices: geom.vertices, segments: geom.segments, transform: t }
+              : { type: "svg-paths", paths: geom.paths, transform: t }
           );
           nodeIds.push(node.id);
-          nodePositions.push({ x: node.transform.x, y: node.transform.y, w: node.transform.width, h: node.transform.height });
+          nodePositions.push({ x: 0, y: 0, w: node.transform.width, h: node.transform.height });
+          nodeClipRects.push(clipRect);
 
           const fill = node.fills[0];
           if (fill && fill.type === "SOLID" && fill.color) {
@@ -148,8 +154,30 @@ export function App() {
           }
         }
       } else if (node.kind === "frame" || node.kind === "group") {
+        let childClip = clipRect;
+
+        // Frame clipsContent
+        if (node.kind === "frame" && node.clipsContent) {
+          const ft = node.transform.absoluteTransform;
+          const fx = ft[0][2];
+          const fy = ft[1][2];
+          const newClip: [number, number, number, number] = [fx, fy, fx + node.transform.width, fy + node.transform.height];
+          childClip = childClip
+            ? [Math.max(childClip[0], newClip[0]), Math.max(childClip[1], newClip[1]), Math.min(childClip[2], newClip[2]), Math.min(childClip[3], newClip[3])]
+            : newClip;
+        }
+
+        // Group with mask child
+        if (node.kind === "group" && node.maskBounds) {
+          const mb = node.maskBounds;
+          const newClip: [number, number, number, number] = [mb.x, mb.y, mb.x + mb.width, mb.y + mb.height];
+          childClip = childClip
+            ? [Math.max(childClip[0], newClip[0]), Math.max(childClip[1], newClip[1]), Math.min(childClip[2], newClip[2]), Math.min(childClip[3], newClip[3])]
+            : newClip;
+        }
+
         for (const child of node.children) {
-          collectShapes(child);
+          collectShapes(child, childClip);
         }
       }
     }
@@ -165,17 +193,22 @@ export function App() {
     renderer.uploadShapes(gpuData);
 
     // Batch create all scene nodes in one atomic store update
+    // Use geometry bbox for bounds since transform is baked into geometry
     const sceneNodes: RectangleSceneNode[] = [];
     for (let i = 0; i < nodeIds.length; i++) {
       const id = nodeIds[i]!;
-      const pos = nodePositions[i]!;
       const color = nodeColors[i]!;
+      const view = new DataView(gpuData.glyphData.buffer, i * 48);
+      const bboxMinX = view.getFloat32(24, true);
+      const bboxMinY = view.getFloat32(28, true);
+      const bboxMaxX = view.getFloat32(32, true);
+      const bboxMaxY = view.getFloat32(36, true);
 
       sceneNodes.push({
         id,
         type: "RECTANGLE",
         name: `Shape ${i}`,
-        bounds: { x: pos.x, y: pos.y, width: pos.w, height: pos.h },
+        bounds: { x: bboxMinX, y: bboxMinY, width: bboxMaxX - bboxMinX, height: bboxMaxY - bboxMinY },
         scaleX: 1,
         scaleY: 1,
         boundsMirroredX: false,
@@ -189,7 +222,7 @@ export function App() {
         fill: color,
       });
 
-      shapeDataMap.current.set(id, { shapeIndex: i, color });
+      shapeDataMap.current.set(id, { shapeIndex: i, color, clipRect: nodeClipRects[i] ?? null });
     }
     importNodes(sceneNodes);
 
@@ -204,8 +237,8 @@ export function App() {
       const pos = nodePositions[i]!;
       minX = Math.min(minX, pos.x + bboxMinX);
       maxX = Math.max(maxX, pos.x + bboxMaxX);
-      minY = Math.min(minY, pos.y - bboxMaxY);
-      maxY = Math.max(maxY, pos.y - bboxMinY);
+      minY = Math.min(minY, pos.y + bboxMinY);
+      maxY = Math.max(maxY, pos.y + bboxMaxY);
     }
     contentBoundsRef.current = { minX, minY, maxX, maxY };
 
@@ -231,16 +264,16 @@ export function App() {
       if (!node) continue;
       instances.push({
         shapeIndex: data.shapeIndex,
-        x: node.bounds.x,
-        y: node.bounds.y,
+        x: 0,
+        y: 0,
         color: data.color,
+        clipRect: data.clipRect ?? undefined,
       });
     }
 
     if (instances.length === 0) return;
 
     const cb = contentBoundsRef.current;
-    const nodeCenterY = cb ? (cb.minY + cb.maxY) / 2 : 0;
 
     const options: SlugRendererOptions = {
       zoom: zoomRef.current,
@@ -248,8 +281,8 @@ export function App() {
       panY: panRef.current.y,
       backgroundColor: [0.12, 0.12, 0.12, 1],
       contentBounds: cb ?? undefined,
-      nodeScaleY: -1,
-      nodeCenterY,
+      nodeScaleY: 1,
+      nodeCenterY: 0,
     };
 
     renderer.render(instances, options);

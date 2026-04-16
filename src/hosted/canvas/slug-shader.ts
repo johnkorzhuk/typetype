@@ -51,6 +51,8 @@ struct GlyphInstance {
   _pad: f32,
   // Per-instance color (RGBA, 0-1)
   color: vec4<f32>,
+  // World-space clip rect (minX, minY, maxX, maxY)
+  clip_rect: vec4<f32>,
 }
 
 struct GlyphData {
@@ -104,6 +106,10 @@ struct VertexOutput {
   @location(1) @interpolate(flat) glyph_index: u32,
   // Per-instance color passed through from vertex
   @location(2) @interpolate(flat) instance_color: vec4<f32>,
+  // World-space clip rect (minX, minY, maxX, maxY)
+  @location(3) @interpolate(flat) clip_rect: vec4<f32>,
+  // World-space position for clip testing
+  @location(4) world_pos: vec2<f32>,
 }
 
 // ============================================================================
@@ -138,36 +144,36 @@ fn vs_main(
 
   // Calculate quad corners (2 triangles = 6 vertices per glyph)
   // Vertex order: 0-1-2, 2-1-3 (counter-clockwise)
-  // Note: We flip Y by using -bbox_max.y for top and -bbox_min.y for bottom
-  // This converts from font space (Y up) to screen space (Y down)
+  // Figma geometry is Y-down (screen space), so no Y-flip needed.
+  // UV maps directly: (0,0) = bbox_min (top-left), (1,1) = bbox_max (bottom-right)
   var local_pos: vec2<f32>;
   var uv: vec2<f32>;
 
   let quad_index = vertex_index % 6u;
   switch quad_index {
-    case 0u: { // Screen top-left (font bottom-left -> flip Y)
-      local_pos = vec2<f32>(bbox_min.x, -bbox_max.y);
+    case 0u: { // Top-left
+      local_pos = vec2<f32>(bbox_min.x, bbox_min.y);
+      uv = vec2<f32>(0.0, 0.0);
+    }
+    case 1u: { // Top-right
+      local_pos = vec2<f32>(bbox_max.x, bbox_min.y);
+      uv = vec2<f32>(1.0, 0.0);
+    }
+    case 2u: { // Bottom-left
+      local_pos = vec2<f32>(bbox_min.x, bbox_max.y);
       uv = vec2<f32>(0.0, 1.0);
     }
-    case 1u: { // Screen top-right (font bottom-right -> flip Y)
-      local_pos = vec2<f32>(bbox_max.x, -bbox_max.y);
-      uv = vec2<f32>(1.0, 1.0);
+    case 3u: { // Bottom-left (second triangle)
+      local_pos = vec2<f32>(bbox_min.x, bbox_max.y);
+      uv = vec2<f32>(0.0, 1.0);
     }
-    case 2u: { // Screen bottom-left (font top-left -> flip Y)
-      local_pos = vec2<f32>(bbox_min.x, -bbox_min.y);
-      uv = vec2<f32>(0.0, 0.0);
-    }
-    case 3u: { // Screen bottom-left (duplicate for second triangle)
-      local_pos = vec2<f32>(bbox_min.x, -bbox_min.y);
-      uv = vec2<f32>(0.0, 0.0);
-    }
-    case 4u: { // Screen top-right (duplicate for second triangle)
-      local_pos = vec2<f32>(bbox_max.x, -bbox_max.y);
-      uv = vec2<f32>(1.0, 1.0);
-    }
-    case 5u: { // Screen bottom-right (font top-right -> flip Y)
-      local_pos = vec2<f32>(bbox_max.x, -bbox_min.y);
+    case 4u: { // Top-right (second triangle)
+      local_pos = vec2<f32>(bbox_max.x, bbox_min.y);
       uv = vec2<f32>(1.0, 0.0);
+    }
+    case 5u: { // Bottom-right
+      local_pos = vec2<f32>(bbox_max.x, bbox_max.y);
+      uv = vec2<f32>(1.0, 1.0);
     }
     default: {
       local_pos = vec2<f32>(0.0, 0.0);
@@ -256,6 +262,8 @@ fn vs_main(
   output.uv = uv;
   output.glyph_index = instance_index;
   output.instance_color = instance.color;
+  output.clip_rect = instance.clip_rect;
+  output.world_pos = world_pos;
 
   return output;
 }
@@ -531,6 +539,13 @@ fn compute_coverage_loopblinn(
 
 @fragment
 fn fs_main(input: VertexOutput) -> @location(0) vec4<f32> {
+  // Clip to parent frame bounds
+  let wp = input.world_pos;
+  let cr = input.clip_rect;
+  if wp.x < cr.x || wp.x > cr.z || wp.y < cr.y || wp.y > cr.w {
+    discard;
+  }
+
   let instance = glyph_instances[input.glyph_index];
   let glyph = glyph_data[instance.glyph_id];
 
