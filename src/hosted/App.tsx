@@ -1,6 +1,6 @@
 import { useState, useEffect, useRef, useCallback } from "react";
 import { useStore } from "@tanstack/react-store";
-import { sendToPlugin, onPluginMessage } from "./plugin-bridge";
+import { onPluginMessage } from "./plugin-bridge";
 import { SlugRenderer } from "./canvas/slug-renderer";
 import { processGeometryForGPU } from "./canvas/path-to-quadratic";
 import type { GPUShapeData } from "./canvas/path-to-quadratic";
@@ -47,7 +47,6 @@ const EMPTY_DRAG: DragState = { type: "none", startMouse: { x: 0, y: 0 }, startP
 
 export function App() {
   const [gpuState, setGpuState] = useState<{ status: string; device?: GPUDevice }>({ status: "loading" });
-  const [importing, setImporting] = useState(false);
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const rendererRef = useRef<SlugRenderer | null>(null);
 
@@ -71,9 +70,6 @@ export function App() {
   // RAF render loop — dirty flag ensures at most one render per display frame
   const dirtyRef = useRef(false);
   const rafRef = useRef<number | null>(null);
-
-  // Force re-render of toolbar (zoom display) without triggering GPU render
-  const [toolbarZoom, setToolbarZoom] = useState(100);
 
   // Mark scene as dirty whenever store changes
   useEffect(() => {
@@ -104,7 +100,6 @@ export function App() {
           pendingNodes.push(msg.node);
           break;
         case "selection-done":
-          setImporting(false);
           processImportedNodes(pendingNodes);
           pendingNodes = [];
           break;
@@ -186,7 +181,12 @@ export function App() {
       collectShapes(node);
     }
 
-    if (shapes.length === 0) return;
+    if (shapes.length === 0) {
+      gpuDataRef.current = null;
+      contentBoundsRef.current = null;
+      dirtyRef.current = true;
+      return;
+    }
 
     const gpuData = processGeometryForGPU(shapes);
     gpuDataRef.current = gpuData;
@@ -245,7 +245,6 @@ export function App() {
     // Reset view
     zoomRef.current = 1;
     panRef.current = { x: 0, y: 0 };
-    setToolbarZoom(100);
     dirtyRef.current = true;
   }
 
@@ -255,7 +254,11 @@ export function App() {
     const gpuData = gpuDataRef.current;
     const state = sceneNodeStore.state;
 
-    if (!renderer || !gpuData || state.nodes.size === 0) return;
+    if (!renderer) return;
+    if (!gpuData || state.nodes.size === 0) {
+      renderer.clear();
+      return;
+    }
 
     // Build flat instances array with per-instance color (single draw call)
     const instances: ShapeInstance[] = [];
@@ -326,7 +329,6 @@ export function App() {
           y: panRef.current.y + mouseY * (1 / newZoom - 1 / oldZoom),
         };
         zoomRef.current = newZoom;
-        setToolbarZoom(Math.round(newZoom * 100));
       } else {
         const speed = (2.0 * dpr) / zoomRef.current;
         panRef.current = {
@@ -463,53 +465,14 @@ export function App() {
     dragRef.current = EMPTY_DRAG;
   }
 
-  // ---- Import handler ----
-  function handleImport() {
-    setImporting(true);
-    sendToPlugin({ type: "import-selection" });
-  }
-
   // ---- Cursor ----
   const drag = dragRef.current;
   let cursor = "default";
   if (isSpaceHeld.current || drag.type === "pan") cursor = drag.type === "pan" ? "grabbing" : "grab";
   else if (drag.type === "move" && drag.hasMoved) cursor = "move";
 
-  const selectedCount = sceneState.selectedIds.size;
-
   return (
     <div style={{ width: "100%", height: "100%", display: "flex", flexDirection: "column", background: "#1e1e1e", color: "#fff", fontFamily: "-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" }}>
-      {/* Toolbar */}
-      <div style={{ padding: "8px 12px", borderBottom: "1px solid #333", fontSize: 12, display: "flex", justifyContent: "space-between", alignItems: "center" }}>
-        <span style={{ color: "#999" }}>TypeType</span>
-        <div style={{ display: "flex", gap: 8, alignItems: "center" }}>
-          <span style={{ color: gpuState.status === "ready" ? "#4ade80" : "#999", fontSize: 11 }}>
-            {gpuState.status === "ready" ? "WebGPU" : gpuState.status === "loading" ? "Loading..." : "Error"}
-          </span>
-          {nodeCount > 0 && (
-            <span style={{ color: "#93c5fd", fontSize: 11 }}>
-              {toolbarZoom}% · {nodeCount} shape{nodeCount !== 1 ? "s" : ""}
-              {selectedCount > 0 ? ` · ${selectedCount} selected` : ""}
-            </span>
-          )}
-          <button
-            onClick={handleImport}
-            disabled={importing}
-            style={{
-              background: importing ? "#333" : "#3b82f6",
-              color: "#fff",
-              border: "none",
-              borderRadius: 4,
-              padding: "4px 12px",
-              fontSize: 12,
-              cursor: importing ? "wait" : "pointer",
-            }}
-          >
-            {importing ? "Importing..." : "Import Selection"}
-          </button>
-        </div>
-      </div>
-
       {/* Canvas */}
       <div style={{ flex: 1, position: "relative", overflow: "hidden", cursor }}>
         <canvas
@@ -519,9 +482,9 @@ export function App() {
           onPointerMove={handlePointerMove}
           onPointerUp={handlePointerUp}
         />
-        {nodeCount === 0 && !importing && (
-          <div style={{ position: "absolute", inset: 0, display: "flex", alignItems: "center", justifyContent: "center", color: "#666", fontSize: 13 }}>
-            Select objects in Figma and click "Import Selection"
+        {nodeCount === 0 && (
+          <div style={{ position: "absolute", inset: 0, display: "flex", alignItems: "center", justifyContent: "center", color: "#555", fontSize: 13, pointerEvents: "none" }}>
+            Nothing selected
           </div>
         )}
       </div>

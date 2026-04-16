@@ -11,6 +11,12 @@ figma.showUI(
   { width: 800, height: 600 }
 );
 
+// Auto-import on selection change and on startup
+figma.on("selectionchange", async () => {
+  await serializeSelection();
+});
+serializeSelection();
+
 figma.ui.onmessage = async (msg: UIMessage) => {
   switch (msg.type) {
     case "import-selection": {

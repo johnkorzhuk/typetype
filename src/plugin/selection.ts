@@ -324,7 +324,6 @@ export async function serializeSelection(): Promise<void> {
   const selection = figma.currentPage.selection;
 
   if (selection.length === 0) {
-    figma.notify("Select objects to import");
     figma.ui.postMessage({ type: "selection-done" });
     return;
   }

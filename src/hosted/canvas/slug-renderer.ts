@@ -351,6 +351,22 @@ export class SlugRenderer {
     this.device.queue.submit([encoder.finish()]);
   }
 
+  clear(): void {
+    const encoder = this.device.createCommandEncoder();
+    const textureView = this.context.getCurrentTexture().createView();
+    const pass = encoder.beginRenderPass({
+      colorAttachments: [{
+        view: this.msaaTexture!.createView(),
+        resolveTarget: textureView,
+        clearValue: { r: 0.12, g: 0.12, b: 0.12, a: 1 },
+        loadOp: "clear",
+        storeOp: "store",
+      }],
+    });
+    pass.end();
+    this.device.queue.submit([encoder.finish()]);
+  }
+
   destroy(): void {
     this.resizeObserver?.disconnect();
     this.uniformBuffer?.destroy();
