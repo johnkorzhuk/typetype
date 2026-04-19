@@ -1,4 +1,4 @@
-import { useState, useEffect, useRef, useCallback } from "react";
+import { useState, useEffect, useRef } from "react";
 import { useStore } from "@tanstack/react-store";
 import { sendToPlugin, onPluginMessage } from "./plugin-bridge";
 import { SlugRenderer } from "./canvas/slug-renderer";
@@ -49,10 +49,13 @@ export function App() {
   const [gpuState, setGpuState] = useState<{ status: string; device?: GPUDevice }>({ status: "loading" });
   const canvasRef = useRef<HTMLCanvasElement>(null);
   const rendererRef = useRef<SlugRenderer | null>(null);
+  const containerRef = useRef<HTMLDivElement>(null);
 
   // Pan/zoom — refs for performance (no re-render on change)
+  // These store TOTAL zoom/pan (including fit-to-content baseline)
   const zoomRef = useRef(1);
   const panRef = useRef({ x: 0, y: 0 });
+  const initialFitZoomRef = useRef(1);
 
   // Drag state as ref (not React state — avoids re-renders during drag)
   const dragRef = useRef<DragState>(EMPTY_DRAG);
@@ -70,6 +73,37 @@ export function App() {
   // RAF render loop — dirty flag ensures at most one render per display frame
   const dirtyRef = useRef(false);
   const rafRef = useRef<number | null>(null);
+
+  // Compute fit zoom/pan from content bounds and canvas size
+  function computeFitZoomPan(): { zoom: number; pan: { x: number; y: number } } | null {
+    const cb = contentBoundsRef.current;
+    const canvas = canvasRef.current;
+    if (!cb || !canvas) return null;
+    const dpr = window.devicePixelRatio || 1;
+    const canvasW = Math.floor(canvas.clientWidth * dpr);
+    const canvasH = Math.floor(canvas.clientHeight * dpr);
+    const padding = 40;
+    const contentW = cb.maxX - cb.minX;
+    const contentH = cb.maxY - cb.minY;
+    if (contentW <= 0 || contentH <= 0) return null;
+    const fitZoom = Math.min((canvasW - 2 * padding) / contentW, (canvasH - 2 * padding) / contentH);
+    const cx = (cb.minX + cb.maxX) / 2;
+    const cy = (cb.minY + cb.maxY) / 2;
+    return {
+      zoom: fitZoom,
+      pan: { x: canvasW / 2 / fitZoom - cx, y: canvasH / 2 / fitZoom - cy },
+    };
+  }
+
+  function updateCursor() {
+    const el = containerRef.current;
+    if (!el) return;
+    const drag = dragRef.current;
+    if (drag.type === "pan") el.style.cursor = "grabbing";
+    else if (isSpaceHeld.current) el.style.cursor = "grab";
+    else if (drag.type === "move" && drag.hasMoved) el.style.cursor = "move";
+    else el.style.cursor = "default";
+  }
 
   // Mark scene as dirty whenever store changes
   useEffect(() => {
@@ -247,14 +281,18 @@ export function App() {
     }
     contentBoundsRef.current = { minX, minY, maxX, maxY };
 
-    // Reset view
-    zoomRef.current = 1;
-    panRef.current = { x: 0, y: 0 };
+    // Fit content to canvas
+    const fit = computeFitZoomPan();
+    if (fit) {
+      zoomRef.current = fit.zoom;
+      panRef.current = fit.pan;
+      initialFitZoomRef.current = fit.zoom;
+    }
     dirtyRef.current = true;
   }
 
   // ---- RAF render loop ----
-  const renderScene = useCallback(() => {
+  function renderScene() {
     const renderer = rendererRef.current;
     const gpuData = gpuDataRef.current;
     const state = sceneNodeStore.state;
@@ -281,20 +319,17 @@ export function App() {
 
     if (instances.length === 0) return;
 
-    const cb = contentBoundsRef.current;
-
     const options: SlugRendererOptions = {
       zoom: zoomRef.current,
       panX: panRef.current.x,
       panY: panRef.current.y,
       backgroundColor: [0.12, 0.12, 0.12, 1],
-      contentBounds: cb ?? undefined,
       nodeScaleY: 1,
       nodeCenterY: 0,
     };
 
     renderer.render(instances, options);
-  }, []);
+  }
 
   // Start RAF loop
   useEffect(() => {
@@ -311,7 +346,7 @@ export function App() {
         cancelAnimationFrame(rafRef.current);
       }
     };
-  }, [renderScene]);
+  }, []);
 
   // ---- Wheel: pan + zoom ----
   useEffect(() => {
@@ -326,19 +361,23 @@ export function App() {
       const mouseY = (e.clientY - rect.top) * dpr;
 
       if (e.ctrlKey || e.metaKey) {
+        // Zoom (trackpad pinch or Ctrl+scroll)
         const factor = Math.exp(-e.deltaY * 0.002);
         const oldZoom = zoomRef.current;
-        const newZoom = Math.max(0.01, Math.min(256, oldZoom * factor));
+        const minZoom = 0.02 * initialFitZoomRef.current;
+        const maxZoom = 256 * initialFitZoomRef.current;
+        const newZoom = Math.max(minZoom, Math.min(maxZoom, oldZoom * factor));
+        // Pin world point under cursor
         panRef.current = {
           x: panRef.current.x + mouseX * (1 / newZoom - 1 / oldZoom),
           y: panRef.current.y + mouseY * (1 / newZoom - 1 / oldZoom),
         };
         zoomRef.current = newZoom;
       } else {
-        const speed = (2.0 * dpr) / zoomRef.current;
+        // Pan (trackpad two-finger or mouse scroll) — 1:1 visual movement
         panRef.current = {
-          x: panRef.current.x - e.deltaX * speed,
-          y: panRef.current.y - e.deltaY * speed,
+          x: panRef.current.x - e.deltaX * dpr / zoomRef.current,
+          y: panRef.current.y - e.deltaY * dpr / zoomRef.current,
         };
       }
       dirtyRef.current = true;
@@ -348,17 +387,30 @@ export function App() {
     return () => canvas.removeEventListener("wheel", handleWheel);
   }, []);
 
-  // ---- Keyboard: spacebar for pan mode ----
+  // ---- Keyboard: spacebar for pan mode, Ctrl+1 zoom-to-fit ----
   useEffect(() => {
     function onKeyDown(e: KeyboardEvent) {
       if (e.code === "Space" && !e.repeat) {
         e.preventDefault();
         isSpaceHeld.current = true;
+        updateCursor();
+      }
+      // Ctrl+1 / Cmd+1: Zoom to fit
+      if ((e.ctrlKey || e.metaKey) && e.code === "Digit1") {
+        e.preventDefault();
+        const fit = computeFitZoomPan();
+        if (fit) {
+          zoomRef.current = fit.zoom;
+          panRef.current = fit.pan;
+          initialFitZoomRef.current = fit.zoom;
+          dirtyRef.current = true;
+        }
       }
     }
     function onKeyUp(e: KeyboardEvent) {
       if (e.code === "Space") {
         isSpaceHeld.current = false;
+        updateCursor();
       }
     }
     window.addEventListener("keydown", onKeyDown);
@@ -371,6 +423,19 @@ export function App() {
 
   // ---- Pointer events: select, drag, pan ----
   function handlePointerDown(e: React.PointerEvent<HTMLCanvasElement>) {
+    // Middle mouse button → pan
+    if (e.button === 1) {
+      e.preventDefault();
+      dragRef.current = {
+        type: "pan",
+        startMouse: { x: e.clientX, y: e.clientY },
+        startPositions: new Map(),
+        hasMoved: false,
+      };
+      canvasRef.current?.setPointerCapture(e.pointerId);
+      updateCursor();
+      return;
+    }
     if (e.button !== 0) return;
     const dpr = window.devicePixelRatio || 1;
 
@@ -383,6 +448,7 @@ export function App() {
         hasMoved: false,
       };
       canvasRef.current?.setPointerCapture(e.pointerId);
+      updateCursor();
       return;
     }
 
@@ -438,13 +504,13 @@ export function App() {
     const hasMoved = drag.hasMoved || Math.abs(dx) > DRAG_THRESHOLD || Math.abs(dy) > DRAG_THRESHOLD;
 
     if (drag.type === "pan") {
-      const panSpeed = (1.25 * dpr) / zoomRef.current;
       panRef.current = {
-        x: panRef.current.x + e.movementX * panSpeed,
-        y: panRef.current.y + e.movementY * panSpeed,
+        x: panRef.current.x + e.movementX * dpr / zoomRef.current,
+        y: panRef.current.y + e.movementY * dpr / zoomRef.current,
       };
       dragRef.current = { ...drag, hasMoved: true };
       dirtyRef.current = true;
+      updateCursor();
       return;
     }
 
@@ -463,29 +529,26 @@ export function App() {
       setNodePositions(positions);
 
       dragRef.current = { ...drag, hasMoved: true };
+      updateCursor();
     }
   }
 
   function handlePointerUp() {
     dragRef.current = EMPTY_DRAG;
+    updateCursor();
   }
-
-  // ---- Cursor ----
-  const drag = dragRef.current;
-  let cursor = "default";
-  if (isSpaceHeld.current || drag.type === "pan") cursor = drag.type === "pan" ? "grabbing" : "grab";
-  else if (drag.type === "move" && drag.hasMoved) cursor = "move";
 
   return (
     <div style={{ width: "100%", height: "100%", display: "flex", flexDirection: "column", background: "#1e1e1e", color: "#fff", fontFamily: "-apple-system, BlinkMacSystemFont, 'Segoe UI', sans-serif" }}>
       {/* Canvas */}
-      <div style={{ flex: 1, position: "relative", overflow: "hidden", cursor }}>
+      <div ref={containerRef} style={{ flex: 1, position: "relative", overflow: "hidden" }}>
         <canvas
           ref={canvasRef}
           style={{ width: "100%", height: "100%", display: "block" }}
           onPointerDown={handlePointerDown}
           onPointerMove={handlePointerMove}
           onPointerUp={handlePointerUp}
+          onMouseDown={(e) => { if (e.button === 1) e.preventDefault(); }}
         />
         {nodeCount === 0 && (
           <div style={{ position: "absolute", inset: 0, display: "flex", alignItems: "center", justifyContent: "center", color: "#555", fontSize: 13, pointerEvents: "none" }}>
