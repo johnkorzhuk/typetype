@@ -9,7 +9,7 @@ import path from "path";
 export default defineConfig({
   build: {
     outDir: "dist",
-    emptyDir: false,
+    emptyOutDir: false,
     target: "es2017",
     lib: {
       entry: path.resolve(__dirname, "src/plugin/code.ts"),

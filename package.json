@@ -6,7 +6,7 @@
   "scripts": {
     "dev:plugin": "vite build --config vite.config.plugin.ts --watch",
     "dev:hosted": "vite --config vite.config.hosted.ts",
-    "dev": "concurrently \"pnpm dev:plugin\" \"pnpm dev:hosted\"",
+    "dev": "pnpm build:ui && concurrently \"pnpm dev:plugin\" \"pnpm dev:hosted\"",
     "build:plugin": "vite build --config vite.config.plugin.ts",
     "build:ui": "vite build --config vite.config.ui.ts",
     "build:hosted": "vite build --config vite.config.hosted.ts",

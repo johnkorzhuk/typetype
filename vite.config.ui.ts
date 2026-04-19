@@ -12,7 +12,7 @@ export default defineConfig({
   root: "src/ui",
   build: {
     outDir: path.resolve(__dirname, "dist"),
-    emptyDir: false,
+    emptyOutDir: false,
     rollupOptions: {
       input: path.resolve(__dirname, "src/ui/ui.html"),
       output: {
