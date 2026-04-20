@@ -101,13 +101,21 @@ function serializeFillGeometry(node: SceneNode & GeometryMixin): SerializedPathG
  * Non-destructively flatten a node to get vector geometry.
  * Clones the node, flattens the clone, reads geometry, then removes the clone.
  */
-function flattenToVector(node: TextNode): { geometry: SerializedVectorGeometry; fills: SerializedPaint[] } {
+function flattenToVector(node: TextNode): {
+  geometry: SerializedVectorGeometry;
+  fills: SerializedPaint[];
+  transform: NodeTransform;
+} {
   const clone = node.clone();
   const flattened = figma.flatten([clone]);
   const geometry = serializeVectorNetwork(flattened);
   const fills = serializePaints(flattened.fills);
+  // Flatten re-bases the node to a tight glyph bbox; its vectorNetwork vertices
+  // are in the flattened node's local space, not the original text's. Ship the
+  // flattened node's transform so the two stay consistent downstream.
+  const transform = extractTransform(flattened);
   flattened.remove();
-  return { geometry, fills };
+  return { geometry, fills, transform };
 }
 
 async function serializeAsRaster(node: SceneNode): Promise<SerializedRasterGeometry> {
@@ -182,12 +190,12 @@ async function serializeNode(node: SceneNode): Promise<SerializedNode | null> {
     case "TEXT": {
       // Flatten text to vector outlines — Figma has already shaped and laid out the text.
       // This avoids needing font files, HarfBuzz, or a text layout engine.
-      const { geometry, fills } = flattenToVector(node);
+      const { geometry, fills, transform: flatTransform } = flattenToVector(node);
       return {
         kind: "shape",
         id: node.id,
         name: node.name,
-        transform,
+        transform: flatTransform,
         geometry,
         fills,
         strokes: serializePaints(node.strokes),
