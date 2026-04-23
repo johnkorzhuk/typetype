@@ -399,7 +399,20 @@ export function processGeometryForGPU(
       quadratics.push(...cubicToQuadratics(cubic, 0.5));
     }
 
-    if (quadratics.length === 0) continue;
+    if (quadratics.length === 0) {
+      // Preserve 1:1 correspondence with input shapes — callers index glyphData
+      // by the input shape index, so we must always push an entry (even an empty
+      // one) or every subsequent shape's metadata shifts by one slot.
+      // curveCount=0 makes the shader produce zero coverage for this slot.
+      glyphEntries.push({
+        curveOffset: 0,
+        curveCount: 0,
+        hBandOffset: 0,
+        hBandCount: 0,
+        bbox: { minX: 0, minY: 0, maxX: 0, maxY: 0 },
+      });
+      continue;
+    }
 
     const bbox = computeBBox(quadratics);
     const bands = computeHorizontalBands(quadratics, bbox);

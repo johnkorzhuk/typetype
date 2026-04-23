@@ -52,11 +52,10 @@ export class SlugRenderer {
   private bandBuffer: GPUBuffer | null = null;
   private bandIndicesBuffer: GPUBuffer | null = null;
   private bindGroup: GPUBindGroup | null = null;
-  private depthTexture: GPUTexture | null = null;
-  private msaaTexture: GPUTexture | null = null;
   private canvasFormat: GPUTextureFormat;
   private shapeData: GPUShapeData | null = null;
   private maxInstances = 4096;
+  private uploadedInstanceCount = 0;
 
   // Pre-allocated staging buffers (reused every frame)
   private uniformStaging = new Float32Array(40);
@@ -87,7 +86,6 @@ export class SlugRenderer {
 
     this.createPipeline();
     this.createStaticBuffers();
-    this.createDepthAndMSAA();
 
     // Use ResizeObserver instead of polling every frame
     this.resizeObserver = new ResizeObserver(() => {
@@ -121,14 +119,6 @@ export class SlugRenderer {
       primitive: {
         topology: "triangle-list",
       },
-      depthStencil: {
-        format: "depth24plus",
-        depthWriteEnabled: true,
-        depthCompare: "less-equal",
-      },
-      multisample: {
-        count: 4,
-      },
     });
   }
 
@@ -141,27 +131,6 @@ export class SlugRenderer {
     this.instanceBuffer = this.device.createBuffer({
       size: this.maxInstances * INSTANCE_STRIDE_BYTES,
       usage: GPUBufferUsage.STORAGE | GPUBufferUsage.COPY_DST,
-    });
-  }
-
-  private createDepthAndMSAA(): void {
-    const w = Math.max(1, this.canvas.width);
-    const h = Math.max(1, this.canvas.height);
-
-    this.depthTexture?.destroy();
-    this.depthTexture = this.device.createTexture({
-      size: [w, h],
-      format: "depth24plus",
-      sampleCount: 4,
-      usage: GPUTextureUsage.RENDER_ATTACHMENT,
-    });
-
-    this.msaaTexture?.destroy();
-    this.msaaTexture = this.device.createTexture({
-      size: [w, h],
-      format: this.canvasFormat,
-      sampleCount: 4,
-      usage: GPUTextureUsage.RENDER_ATTACHMENT,
     });
   }
 
@@ -215,26 +184,31 @@ export class SlugRenderer {
   }
 
   /**
-   * Render all shape instances in a single draw call.
-   * Instances carry their own color — no multi-pass needed.
+   * Resize the canvas backing store if the CSS size changed since last frame.
+   * Returns true if a resize happened.
    */
-  render(instances: ShapeInstance[], options: SlugRendererOptions): void {
-    if (!this.pipeline || !this.bindGroup || !this.shapeData) return;
-    if (instances.length === 0) return;
-
-    // Handle canvas resize (only when ResizeObserver fires)
-    if (this.needsResize) {
-      this.needsResize = false;
-      const dpr = window.devicePixelRatio || 1;
-      const displayW = Math.floor(this.canvas.clientWidth * dpr);
-      const displayH = Math.floor(this.canvas.clientHeight * dpr);
-      if (this.canvas.width !== displayW || this.canvas.height !== displayH) {
-        this.canvas.width = displayW;
-        this.canvas.height = displayH;
-        this.createDepthAndMSAA();
-      }
+  ensureSize(): boolean {
+    if (!this.needsResize) return false;
+    this.needsResize = false;
+    const dpr = window.devicePixelRatio || 1;
+    const displayW = Math.floor(this.canvas.clientWidth * dpr);
+    const displayH = Math.floor(this.canvas.clientHeight * dpr);
+    if (this.canvas.width !== displayW || this.canvas.height !== displayH) {
+      this.canvas.width = displayW;
+      this.canvas.height = displayH;
+      return true;
     }
+    return false;
+  }
 
+  getCanvasFormat(): GPUTextureFormat { return this.canvasFormat; }
+  getCanvasContext(): GPUCanvasContext { return this.context; }
+
+  /**
+   * Write per-frame uniforms (zoom/pan/canvas size). Call once per frame
+   * before recordDraws.
+   */
+  prepareFrame(options: SlugRendererOptions): void {
     // Fill uniform staging buffer (reused, no allocation)
     const u = this.uniformStaging;
     u.fill(0);
@@ -289,8 +263,10 @@ export class SlugRenderer {
     u[35] = 5000;
 
     this.device.queue.writeBuffer(this.uniformBuffer!, 0, u);
+  }
 
-    // Fill instance staging buffer (reused, no allocation)
+  /** Write all shape instances to the GPU instance buffer in one call. */
+  uploadInstances(instances: ShapeInstance[]): void {
     const count = Math.min(instances.length, this.maxInstances);
     const iU32 = this.instanceStagingU32;
     const iF32 = this.instanceStagingF32;
@@ -298,34 +274,54 @@ export class SlugRenderer {
     for (let i = 0; i < count; i++) {
       const inst = instances[i]!;
       const offset = i * INSTANCE_STRIDE_F32;
-      iU32[offset] = inst.shapeIndex;        // glyph_id (u32)
-      iF32[offset + 1] = inst.x;             // x
-      iF32[offset + 2] = inst.y;             // y
-      iF32[offset + 3] = 0;                  // _pad
-      iF32[offset + 4] = inst.color[0];      // color.r
-      iF32[offset + 5] = inst.color[1];      // color.g
-      iF32[offset + 6] = inst.color[2];      // color.b
-      iF32[offset + 7] = inst.color[3];      // color.a
+      iU32[offset] = inst.shapeIndex;
+      iF32[offset + 1] = inst.x;
+      iF32[offset + 2] = inst.y;
+      iF32[offset + 3] = 0;
+      iF32[offset + 4] = inst.color[0];
+      iF32[offset + 5] = inst.color[1];
+      iF32[offset + 6] = inst.color[2];
+      iF32[offset + 7] = inst.color[3];
       const cr = inst.clipRect ?? [-1e9, -1e9, 1e9, 1e9];
-      iF32[offset + 8] = cr[0];             // clip_rect.min_x
-      iF32[offset + 9] = cr[1];             // clip_rect.min_y
-      iF32[offset + 10] = cr[2];            // clip_rect.max_x
-      iF32[offset + 11] = cr[3];            // clip_rect.max_y
+      iF32[offset + 8] = cr[0];
+      iF32[offset + 9] = cr[1];
+      iF32[offset + 10] = cr[2];
+      iF32[offset + 11] = cr[3];
     }
-    this.device.queue.writeBuffer(
-      this.instanceBuffer!, 0,
-      this.instanceStaging, 0,
-      count * INSTANCE_STRIDE_BYTES
-    );
+    if (count > 0) {
+      this.device.queue.writeBuffer(
+        this.instanceBuffer!, 0,
+        this.instanceStaging, 0,
+        count * INSTANCE_STRIDE_BYTES
+      );
+    }
+    this.uploadedInstanceCount = count;
+  }
 
-    // Single render pass, single submit
+  /** Record draw commands into an existing pass for the instance range. */
+  recordDraws(pass: GPURenderPassEncoder, firstInstance: number, count: number): void {
+    if (!this.pipeline || !this.bindGroup) return;
+    if (count <= 0) return;
+    pass.setPipeline(this.pipeline);
+    pass.setBindGroup(0, this.bindGroup);
+    pass.draw(6, count, 0, firstInstance);
+  }
+
+  /**
+   * Backwards-compat one-shot render. Prepares, uploads, opens a pass and draws.
+   */
+  render(instances: ShapeInstance[], options: SlugRendererOptions): void {
+    if (!this.pipeline || !this.bindGroup || !this.shapeData) return;
+    if (instances.length === 0) return;
+    this.ensureSize();
+    this.prepareFrame(options);
+    this.uploadInstances(instances);
+
     const encoder = this.device.createCommandEncoder();
     const textureView = this.context.getCurrentTexture().createView();
-
     const pass = encoder.beginRenderPass({
       colorAttachments: [{
-        view: this.msaaTexture!.createView(),
-        resolveTarget: textureView,
+        view: textureView,
         clearValue: {
           r: options.backgroundColor[0],
           g: options.backgroundColor[1],
@@ -335,19 +331,9 @@ export class SlugRenderer {
         loadOp: "clear",
         storeOp: "store",
       }],
-      depthStencilAttachment: {
-        view: this.depthTexture!.createView(),
-        depthClearValue: 1.0,
-        depthLoadOp: "clear",
-        depthStoreOp: "discard",
-      },
     });
-
-    pass.setPipeline(this.pipeline);
-    pass.setBindGroup(0, this.bindGroup);
-    pass.draw(6, count);
+    this.recordDraws(pass, 0, this.uploadedInstanceCount);
     pass.end();
-
     this.device.queue.submit([encoder.finish()]);
   }
 
@@ -356,8 +342,7 @@ export class SlugRenderer {
     const textureView = this.context.getCurrentTexture().createView();
     const pass = encoder.beginRenderPass({
       colorAttachments: [{
-        view: this.msaaTexture!.createView(),
-        resolveTarget: textureView,
+        view: textureView,
         clearValue: { r: 0.12, g: 0.12, b: 0.12, a: 1 },
         loadOp: "clear",
         storeOp: "store",
@@ -375,7 +360,5 @@ export class SlugRenderer {
     this.glyphDataBuffer?.destroy();
     this.bandBuffer?.destroy();
     this.bandIndicesBuffer?.destroy();
-    this.depthTexture?.destroy();
-    this.msaaTexture?.destroy();
   }
 }

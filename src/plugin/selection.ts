@@ -98,24 +98,65 @@ function serializeFillGeometry(node: SceneNode & GeometryMixin): SerializedPathG
 }
 
 /**
+ * Ensure every font used by a TextNode is loaded before figma.flatten().
+ * Without this, flatten throws for any unloaded font and aborts serialization.
+ */
+async function loadFontsForText(node: TextNode): Promise<void> {
+  const seen = new Set<string>();
+  const load = async (f: FontName) => {
+    const key = `${f.family}|${f.style}`;
+    if (seen.has(key)) return;
+    seen.add(key);
+    await figma.loadFontAsync(f);
+  };
+  if (node.fontName === figma.mixed) {
+    const segments = node.getStyledTextSegments(["fontName"]);
+    for (const seg of segments) await load(seg.fontName);
+  } else {
+    await load(node.fontName);
+  }
+}
+
+/**
  * Non-destructively flatten a node to get vector geometry.
  * Clones the node, flattens the clone, reads geometry, then removes the clone.
+ *
+ * Returns the flattened node's absoluteTransform — Figma bakes any rotation/skew
+ * into the vertices, leaving the new node with a translation-only transform.
+ * The original TextNode's transform would double-apply rotation.
  */
-function flattenToVector(node: TextNode): { geometry: SerializedVectorGeometry; fills: SerializedPaint[] } {
+function flattenToVector(node: TextNode): {
+  geometry: SerializedVectorGeometry;
+  fills: SerializedPaint[];
+  transform: NodeTransform;
+} {
   const clone = node.clone();
   const flattened = figma.flatten([clone]);
   const geometry = serializeVectorNetwork(flattened);
   const fills = serializePaints(flattened.fills);
+  const transform = extractTransform(flattened);
   flattened.remove();
-  return { geometry, fills };
+  return { geometry, fills, transform };
 }
 
-async function serializeAsRaster(node: SceneNode): Promise<SerializedRasterGeometry> {
+async function serializeAsRaster(node: SceneNode): Promise<{
+  geometry: SerializedRasterGeometry;
+  worldBounds: { x: number; y: number; width: number; height: number };
+}> {
   const png = await node.exportAsync({
     format: "PNG",
     constraint: { type: "SCALE", value: 2 },
   });
-  return { type: "raster", png, width: node.width, height: node.height };
+  // Use the visual AABB so the textured quad lands in the same place Figma draws it.
+  // exportAsync produces pixels matching this AABB regardless of rotation/effects.
+  const bb = node.absoluteBoundingBox;
+  const worldBounds = bb
+    ? { x: bb.x, y: bb.y, width: bb.width, height: bb.height }
+    : { x: node.absoluteTransform[0][2], y: node.absoluteTransform[1][2], width: node.width, height: node.height };
+  return {
+    geometry: { type: "raster", png, width: node.width, height: node.height },
+    worldBounds,
+  };
 }
 
 function hasEffectsOrMasks(node: SceneNode): boolean {
@@ -126,19 +167,26 @@ function hasEffectsOrMasks(node: SceneNode): boolean {
   return false;
 }
 
-function findImagePaints(node: SceneNode): string[] {
-  const hashes: string[] = [];
-  if ("fills" in node) {
-    const fills = (node as SceneNode & MinimalFillsMixin).fills;
-    if (fills !== figma.mixed) {
-      for (const fill of fills) {
-        if (fill.type === "IMAGE" && fill.imageHash) {
-          hashes.push(fill.imageHash);
-        }
-      }
-    }
+function nodeHasImageFill(node: SceneNode): boolean {
+  if (!("fills" in node)) return false;
+  const fills = (node as SceneNode & MinimalFillsMixin).fills;
+  if (fills === figma.mixed) return false;
+  for (const fill of fills) {
+    if (fill.type === "IMAGE" && fill.visible !== false) return true;
   }
-  return hashes;
+  return false;
+}
+
+async function rasterFallback(node: SceneNode): Promise<SerializedRasterNode> {
+  const { geometry, worldBounds } = await serializeAsRaster(node);
+  return {
+    kind: "raster-fallback",
+    id: node.id,
+    name: node.name,
+    transform: extractTransform(node),
+    worldBounds,
+    png: geometry.png,
+  };
 }
 
 function serializeVectorNode(node: VectorNode, transform: NodeTransform): SerializedShapeNode {
@@ -182,12 +230,15 @@ async function serializeNode(node: SceneNode): Promise<SerializedNode | null> {
     case "TEXT": {
       // Flatten text to vector outlines — Figma has already shaped and laid out the text.
       // This avoids needing font files, HarfBuzz, or a text layout engine.
-      const { geometry, fills } = flattenToVector(node);
+      // Use the flattened node's transform: figma.flatten() bakes rotation/skew into
+      // the vertices, so we must NOT re-apply the original TextNode's rotating transform.
+      await loadFontsForText(node);
+      const { geometry, fills, transform: flattenTransform } = flattenToVector(node);
       return {
         kind: "shape",
         id: node.id,
         name: node.name,
-        transform,
+        transform: flattenTransform,
         geometry,
         fills,
         strokes: serializePaints(node.strokes),
@@ -200,6 +251,7 @@ async function serializeNode(node: SceneNode): Promise<SerializedNode | null> {
     }
 
     case "VECTOR":
+      if (nodeHasImageFill(node)) return await rasterFallback(node);
       return serializeVectorNode(node, transform);
 
     case "RECTANGLE":
@@ -208,20 +260,14 @@ async function serializeNode(node: SceneNode): Promise<SerializedNode | null> {
     case "STAR":
     case "LINE":
     case "BOOLEAN_OPERATION":
+      if (nodeHasImageFill(node)) return await rasterFallback(node);
       return serializeShapeNode(node, transform);
 
     case "FRAME":
     case "COMPONENT":
     case "COMPONENT_SET": {
-      if (hasEffectsOrMasks(node)) {
-        const raster = await serializeAsRaster(node);
-        return {
-          kind: "raster-fallback",
-          id: node.id,
-          name: node.name,
-          transform,
-          png: raster.png,
-        } satisfies SerializedRasterNode;
+      if (hasEffectsOrMasks(node) || nodeHasImageFill(node)) {
+        return await rasterFallback(node);
       }
 
       const children: SerializedNode[] = [];
@@ -244,15 +290,8 @@ async function serializeNode(node: SceneNode): Promise<SerializedNode | null> {
     }
 
     case "INSTANCE": {
-      if (hasEffectsOrMasks(node)) {
-        const raster = await serializeAsRaster(node);
-        return {
-          kind: "raster-fallback",
-          id: node.id,
-          name: node.name,
-          transform,
-          png: raster.png,
-        } satisfies SerializedRasterNode;
+      if (hasEffectsOrMasks(node) || nodeHasImageFill(node)) {
+        return await rasterFallback(node);
       }
 
       const children: SerializedNode[] = [];
@@ -301,14 +340,7 @@ async function serializeNode(node: SceneNode): Promise<SerializedNode | null> {
 
     default: {
       if ("exportAsync" in node) {
-        const raster = await serializeAsRaster(node);
-        return {
-          kind: "raster-fallback",
-          id: node.id,
-          name: node.name,
-          transform,
-          png: raster.png,
-        } satisfies SerializedRasterNode;
+        return await rasterFallback(node);
       }
       return null;
     }
@@ -316,9 +348,34 @@ async function serializeNode(node: SceneNode): Promise<SerializedNode | null> {
 }
 
 /**
+ * Path of child indices from page root to the node. Lexicographic comparison
+ * of two paths matches Figma's document back-to-front z-order.
+ */
+function getDocumentPath(node: BaseNode): number[] {
+  const path: number[] = [];
+  let current: BaseNode | null = node;
+  while (current && current.parent) {
+    const parent = current.parent as BaseNode & ChildrenMixin;
+    path.unshift(parent.children.indexOf(current as SceneNode));
+    current = current.parent;
+  }
+  return path;
+}
+
+function compareDocumentPaths(a: number[], b: number[]): number {
+  const len = Math.min(a.length, b.length);
+  for (let i = 0; i < len; i++) {
+    const diff = (a[i] ?? 0) - (b[i] ?? 0);
+    if (diff !== 0) return diff;
+  }
+  return a.length - b.length;
+}
+
+/**
  * Serialize the current Figma selection and stream results to the UI.
  * Text nodes are flattened to vector outlines. All other shapes use
- * fillGeometry or vectorNetwork directly.
+ * fillGeometry or vectorNetwork directly. Nodes are emitted in document
+ * back-to-front z-order so the UI's draw order matches Figma's canvas.
  */
 export async function serializeSelection(): Promise<void> {
   const selection = figma.currentPage.selection;
@@ -328,24 +385,17 @@ export async function serializeSelection(): Promise<void> {
     return;
   }
 
-  const imageHashes = new Set<string>();
+  const ordered = [...selection]
+    .map((n) => ({ node: n, path: getDocumentPath(n) }))
+    .sort((a, b) => compareDocumentPaths(a.path, b.path));
 
-  for (const node of selection) {
-    const serialized = await serializeNode(node);
-    if (!serialized) continue;
-
-    for (const hash of findImagePaints(node)) {
-      imageHashes.add(hash);
-    }
-
-    figma.ui.postMessage({ type: "selection-node", node: serialized });
-  }
-
-  for (const hash of imageHashes) {
-    const image = figma.getImageByHash(hash);
-    if (image) {
-      const bytes = await image.getBytesAsync();
-      figma.ui.postMessage({ type: "image-data", hash, bytes });
+  for (const { node } of ordered) {
+    try {
+      const serialized = await serializeNode(node);
+      if (!serialized) continue;
+      figma.ui.postMessage({ type: "selection-node", node: serialized });
+    } catch (e) {
+      console.error(`[typetype] Failed to serialize node "${node.name}" (${node.type}):`, e);
     }
   }
 

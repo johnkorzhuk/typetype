@@ -114,6 +114,8 @@ export interface SerializedRasterNode {
   id: string;
   name: string;
   transform: NodeTransform;
+  /** Visual AABB in world space — where the PNG should be drawn, axis-aligned. */
+  worldBounds: { x: number; y: number; width: number; height: number };
   png: Uint8Array;
 }
 
@@ -128,13 +130,11 @@ export type SerializedNode =
 
 export type PluginMessage =
   | { type: "selection-node"; node: SerializedNode }
-  | { type: "selection-done" }
-  | { type: "image-data"; hash: string; bytes: Uint8Array };
+  | { type: "selection-done" };
 
 // --- Messages: UI → Sandbox ---
 
 export type UIMessage =
   | { type: "ui-ready" }
   | { type: "import-selection" }
-  | { type: "request-image"; hash: string }
   | { type: "write-back"; nodes: SerializedNode[] };

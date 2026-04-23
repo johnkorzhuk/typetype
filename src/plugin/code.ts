@@ -27,14 +27,6 @@ figma.ui.onmessage = async (msg: UIMessage) => {
       await serializeSelection();
       break;
     }
-    case "request-image": {
-      const image = figma.getImageByHash(msg.hash);
-      if (image) {
-        const bytes = await image.getBytesAsync();
-        figma.ui.postMessage({ type: "image-data", hash: msg.hash, bytes });
-      }
-      break;
-    }
     case "write-back": {
       // TODO: implement write-back
       figma.notify("Write-back not yet implemented");
