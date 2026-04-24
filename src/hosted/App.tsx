@@ -31,6 +31,9 @@ interface SceneShapeData {
   color: [number, number, number, number];
   /** World-space clip rect from parent frame, or null for no clipping */
   clipRect: [number, number, number, number] | null;
+  /** World-space origin for this shape; vertex shader adds this to local curve coords. */
+  offsetX: number;
+  offsetY: number;
 }
 
 interface SceneRasterData {
@@ -306,11 +309,20 @@ export function App() {
           continue;
         }
 
+        // Curves are stored in local space; add per-shape offset back to get
+        // world-space bounds for hit testing and fit-to-content.
+        const ox = gpuData.offsets[i * 2]!;
+        const oy = gpuData.offsets[i * 2 + 1]!;
+        const worldMinX = bboxMinX + ox;
+        const worldMinY = bboxMinY + oy;
+        const worldMaxX = bboxMaxX + ox;
+        const worldMaxY = bboxMaxY + oy;
+
         sceneNodes.push({
           id,
           type: "RECTANGLE",
           name: `Shape ${i}`,
-          bounds: { x: bboxMinX, y: bboxMinY, width: bboxMaxX - bboxMinX, height: bboxMaxY - bboxMinY },
+          bounds: { x: worldMinX, y: worldMinY, width: worldMaxX - worldMinX, height: worldMaxY - worldMinY },
           scaleX: 1,
           scaleY: 1,
           boundsMirroredX: false,
@@ -324,8 +336,8 @@ export function App() {
           fill: color,
         });
 
-        shapeDataMap.current.set(id, { shapeIndex: i, color, clipRect: shapeClipRects[i] ?? null });
-        expandBounds(bboxMinX, bboxMinY, bboxMaxX, bboxMaxY);
+        shapeDataMap.current.set(id, { shapeIndex: i, color, clipRect: shapeClipRects[i] ?? null, offsetX: ox, offsetY: oy });
+        expandBounds(worldMinX, worldMinY, worldMaxX, worldMaxY);
       }
     } else {
       gpuDataRef.current = null;
@@ -429,7 +441,7 @@ export function App() {
         const idx = shapeInstances.length;
         shapeInstances.push({
           shapeIndex: data.shapeIndex,
-          x: 0, y: 0,
+          x: data.offsetX, y: data.offsetY,
           color: data.color,
           clipRect: data.clipRect ?? undefined,
         });

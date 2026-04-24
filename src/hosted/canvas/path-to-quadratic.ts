@@ -113,85 +113,135 @@ function subdivideCubic(c: CubicCurve, t: number): [CubicCurve, CubicCurve] {
  */
 export function parseSvgPath(d: string): CubicCurve[] {
   const cubics: CubicCurve[] = [];
-  const tokens = d.match(/[MLCQZ]|[-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?/g);
-  if (!tokens) return cubics;
+  // Match commands (upper/lower case) and numbers. Flags allow exponents and
+  // leading-dot decimals. Arcs are unsupported — Figma's fillGeometry doesn't
+  // emit them, but if it ever did we'd need a cubic approximation.
+  const tokenRe = /([MmLlHhVvCcSsQqTtZz])|([-+]?(?:\d+\.?\d*|\.\d+)(?:[eE][-+]?\d+)?)/g;
+  const tokens: string[] = [];
+  let m: RegExpExecArray | null;
+  while ((m = tokenRe.exec(d)) !== null) tokens.push(m[0]!);
+  if (tokens.length === 0) return cubics;
+
+  const isCmd = (t: string) => /^[A-Za-z]$/.test(t);
+  const isNum = (t: string | undefined) => t !== undefined && !isCmd(t);
 
   let i = 0;
-  let cx = 0, cy = 0;  // current point
-  let sx = 0, sy = 0;  // subpath start
+  let cx = 0, cy = 0;    // current point
+  let sx = 0, sy = 0;    // subpath start
+  let lastCtrlX = 0;     // reflected control for S (last cubic's p2)
+  let lastCtrlY = 0;
+  let lastQCtrlX = 0;    // reflected control for T (last quadratic's control)
+  let lastQCtrlY = 0;
+  let lastCubic = false;
+  let lastQuad = false;
 
-  function nextNum(): number {
-    return parseFloat(tokens![++i]!) || 0;
-  }
+  const num = () => parseFloat(tokens[i++]!) || 0;
+  const pushLine = (x: number, y: number) => {
+    cubics.push({
+      p0: { x: cx, y: cy },
+      p1: { x: cx + (x - cx) / 3, y: cy + (y - cy) / 3 },
+      p2: { x: cx + 2 * (x - cx) / 3, y: cy + 2 * (y - cy) / 3 },
+      p3: { x, y },
+    });
+    cx = x; cy = y;
+    lastCubic = false; lastQuad = false;
+  };
+  const pushCubic = (x1: number, y1: number, x2: number, y2: number, x: number, y: number) => {
+    cubics.push({ p0: { x: cx, y: cy }, p1: { x: x1, y: y1 }, p2: { x: x2, y: y2 }, p3: { x, y } });
+    lastCtrlX = x2; lastCtrlY = y2;
+    cx = x; cy = y;
+    lastCubic = true; lastQuad = false;
+  };
+  const pushQuad = (qx: number, qy: number, x: number, y: number) => {
+    // Elevate quadratic to cubic.
+    cubics.push({
+      p0: { x: cx, y: cy },
+      p1: { x: cx + 2 * (qx - cx) / 3, y: cy + 2 * (qy - cy) / 3 },
+      p2: { x: x + 2 * (qx - x) / 3, y: y + 2 * (qy - y) / 3 },
+      p3: { x, y },
+    });
+    lastQCtrlX = qx; lastQCtrlY = qy;
+    cx = x; cy = y;
+    lastCubic = false; lastQuad = true;
+  };
 
+  let cmd = "";
   while (i < tokens.length) {
-    const cmd = tokens[i]!;
+    const t = tokens[i]!;
+    if (isCmd(t)) {
+      cmd = t;
+      i++;
+    }
+    // Relative vs absolute reference origin for this coordinate run.
+    const rel = cmd >= "a" && cmd <= "z";
+    const ox = rel ? cx : 0;
+    const oy = rel ? cy : 0;
+
     switch (cmd) {
-      case "M":
-        cx = nextNum();
-        cy = nextNum();
-        sx = cx;
-        sy = cy;
-        break;
-      case "L": {
-        const x = nextNum();
-        const y = nextNum();
-        // Line as degenerate cubic
-        cubics.push({
-          p0: { x: cx, y: cy },
-          p1: { x: cx + (x - cx) / 3, y: cy + (y - cy) / 3 },
-          p2: { x: cx + 2 * (x - cx) / 3, y: cy + 2 * (y - cy) / 3 },
-          p3: { x, y },
-        });
-        cx = x;
-        cy = y;
+      case "M": case "m": {
+        const x = num() + ox;
+        const y = num() + oy;
+        cx = x; cy = y; sx = x; sy = y;
+        lastCubic = false; lastQuad = false;
+        // Per SVG spec: subsequent coordinate pairs after M are implicit L (or l for m).
+        cmd = rel ? "l" : "L";
         break;
       }
-      case "C": {
-        const x1 = nextNum(), y1 = nextNum();
-        const x2 = nextNum(), y2 = nextNum();
-        const x = nextNum(), y = nextNum();
-        cubics.push({
-          p0: { x: cx, y: cy },
-          p1: { x: x1, y: y1 },
-          p2: { x: x2, y: y2 },
-          p3: { x, y },
-        });
-        cx = x;
-        cy = y;
+      case "L": case "l": {
+        const x = num() + ox;
+        const y = num() + oy;
+        pushLine(x, y);
         break;
       }
-      case "Q": {
-        // Quadratic — elevate to cubic for uniform handling
-        const qx = nextNum(), qy = nextNum();
-        const x = nextNum(), y = nextNum();
-        cubics.push({
-          p0: { x: cx, y: cy },
-          p1: { x: cx + 2 * (qx - cx) / 3, y: cy + 2 * (qy - cy) / 3 },
-          p2: { x: x + 2 * (qx - x) / 3, y: y + 2 * (qy - y) / 3 },
-          p3: { x, y },
-        });
-        cx = x;
-        cy = y;
+      case "H": case "h": {
+        const x = num() + ox;
+        pushLine(x, cy);
         break;
       }
-      case "Z":
-        if (cx !== sx || cy !== sy) {
-          cubics.push({
-            p0: { x: cx, y: cy },
-            p1: { x: cx + (sx - cx) / 3, y: cy + (sy - cy) / 3 },
-            p2: { x: cx + 2 * (sx - cx) / 3, y: cy + 2 * (sy - cy) / 3 },
-            p3: { x: sx, y: sy },
-          });
-        }
-        cx = sx;
-        cy = sy;
+      case "V": case "v": {
+        const y = num() + oy;
+        pushLine(cx, y);
         break;
+      }
+      case "C": case "c": {
+        const x1 = num() + ox, y1 = num() + oy;
+        const x2 = num() + ox, y2 = num() + oy;
+        const x  = num() + ox, y  = num() + oy;
+        pushCubic(x1, y1, x2, y2, x, y);
+        break;
+      }
+      case "S": case "s": {
+        const x1 = lastCubic ? 2 * cx - lastCtrlX : cx;
+        const y1 = lastCubic ? 2 * cy - lastCtrlY : cy;
+        const x2 = num() + ox, y2 = num() + oy;
+        const x  = num() + ox, y  = num() + oy;
+        pushCubic(x1, y1, x2, y2, x, y);
+        break;
+      }
+      case "Q": case "q": {
+        const qx = num() + ox, qy = num() + oy;
+        const x  = num() + ox, y  = num() + oy;
+        pushQuad(qx, qy, x, y);
+        break;
+      }
+      case "T": case "t": {
+        const qx = lastQuad ? 2 * cx - lastQCtrlX : cx;
+        const qy = lastQuad ? 2 * cy - lastQCtrlY : cy;
+        const x  = num() + ox, y  = num() + oy;
+        pushQuad(qx, qy, x, y);
+        break;
+      }
+      case "Z": case "z": {
+        if (cx !== sx || cy !== sy) pushLine(sx, sy);
+        cx = sx; cy = sy;
+        lastCubic = false; lastQuad = false;
+        break;
+      }
       default:
-        // Skip unknown tokens
+        // Unknown or missing initial command — consume one number to avoid looping.
+        if (isNum(tokens[i])) i++;
         break;
     }
-    i++;
   }
 
   return cubics;
@@ -331,6 +381,16 @@ export interface GPUShapeData {
   bandData: Float32Array;
   /** Band indices (interleaved forward/reverse u32) */
   bandIndices: Uint32Array;
+  /**
+   * Per-shape world-space origin offset [x0, y0, x1, y1, ...]. Each shape's
+   * curves and bbox are stored in LOCAL coordinates (world - offset); the
+   * caller pairs this offset with ShapeInstance.x/y so the vertex shader's
+   * `world_pos = instance.xy + local_pos` reconstructs the world position.
+   * Keeping curve/bbox math in small numbers (≈0–2000) preserves fp32
+   * precision in the fragment shader's winding/distance/derivative work —
+   * critical for text, where large world coords drift artifacts under zoom.
+   */
+  offsets: Float32Array;
   /** Number of shapes */
   shapeCount: number;
   /** Total curves */
@@ -369,6 +429,7 @@ export function processGeometryForGPU(
     hBandOffset: number;
     hBandCount: number;
     bbox: BBox;
+    offset: { x: number; y: number };
   }> = [];
 
   for (const shape of shapes) {
@@ -394,7 +455,7 @@ export function processGeometryForGPU(
     }
 
     // Convert cubics to quadratics
-    const quadratics: QuadraticCurve[] = [];
+    let quadratics: QuadraticCurve[] = [];
     for (const cubic of cubics) {
       quadratics.push(...cubicToQuadratics(cubic, 0.5));
     }
@@ -410,11 +471,28 @@ export function processGeometryForGPU(
         hBandOffset: 0,
         hBandCount: 0,
         bbox: { minX: 0, minY: 0, maxX: 0, maxY: 0 },
+        offset: { x: 0, y: 0 },
       });
       continue;
     }
 
-    const bbox = computeBBox(quadratics);
+    // Normalize curves to local space by subtracting the world-space bbox min.
+    // The offset is carried separately and re-added via ShapeInstance.x/y in
+    // the vertex shader — keeps fragment-shader math in low-magnitude fp32.
+    const worldBBox = computeBBox(quadratics);
+    const ox = worldBBox.minX;
+    const oy = worldBBox.minY;
+    quadratics = quadratics.map((q) => ({
+      p1: { x: q.p1.x - ox, y: q.p1.y - oy },
+      p2: { x: q.p2.x - ox, y: q.p2.y - oy },
+      p3: { x: q.p3.x - ox, y: q.p3.y - oy },
+    }));
+    const bbox: BBox = {
+      minX: worldBBox.minX - ox,
+      minY: worldBBox.minY - oy,
+      maxX: worldBBox.maxX - ox,
+      maxY: worldBBox.maxY - oy,
+    };
     const bands = computeHorizontalBands(quadratics, bbox);
 
     const curveOffset = allCurves.length;
@@ -437,6 +515,7 @@ export function processGeometryForGPU(
       hBandOffset: bandOffset,
       hBandCount: bands.length,
       bbox,
+      offset: { x: ox, y: oy },
     });
   }
 
@@ -498,11 +577,18 @@ export function processGeometryForGPU(
 
   const bandIndices = new Uint32Array(allBandIndices);
 
+  const offsets = new Float32Array(glyphEntries.length * 2);
+  for (let i = 0; i < glyphEntries.length; i++) {
+    offsets[i * 2] = glyphEntries[i]!.offset.x;
+    offsets[i * 2 + 1] = glyphEntries[i]!.offset.y;
+  }
+
   return {
     curveData,
     glyphData,
     bandData,
     bandIndices: bandIndices.length > 0 ? bandIndices : new Uint32Array(4),
+    offsets,
     shapeCount: glyphEntries.length,
     totalCurves: allCurves.length,
   };
