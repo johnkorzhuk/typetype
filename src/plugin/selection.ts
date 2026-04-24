@@ -118,25 +118,27 @@ async function loadFontsForText(node: TextNode): Promise<void> {
 }
 
 /**
- * Non-destructively flatten a node to get vector geometry.
- * Clones the node, flattens the clone, reads geometry, then removes the clone.
+ * Serialize a TextNode's glyph outlines to SVG paths.
  *
- * Returns the flattened node's absoluteTransform — Figma bakes any rotation/skew
- * into the vertices, leaving the new node with a translation-only transform.
- * The original TextNode's transform would double-apply rotation.
+ * Uses TextNode.fillGeometry (from GeometryMixin), which returns the laid-out
+ * text as vector paths in the node's LOCAL coordinate space. The caller pairs
+ * this with the TextNode's own absoluteTransform — identical to how every
+ * other GeometryMixin shape (RECTANGLE, VECTOR, ELLIPSE, …) is handled, so
+ * text bboxes land in the same world-space frame as siblings in multi-select.
+ *
+ * Avoids figma.flatten() entirely: clone+flatten re-anchors the resulting
+ * VectorNode's coordinate system in ways that don't round-trip back to world
+ * space when the text's parent chain has its own transforms (nested frames,
+ * auto-layout, etc.), which is what broke multi-select.
  */
-function flattenToVector(node: TextNode): {
-  geometry: SerializedVectorGeometry;
-  fills: SerializedPaint[];
-  transform: NodeTransform;
-} {
-  const clone = node.clone();
-  const flattened = figma.flatten([clone]);
-  const geometry = serializeVectorNetwork(flattened);
-  const fills = serializePaints(flattened.fills);
-  const transform = extractTransform(flattened);
-  flattened.remove();
-  return { geometry, fills, transform };
+function textToVectorPaths(node: TextNode): SerializedPathGeometry {
+  return {
+    type: "svg-paths",
+    paths: node.fillGeometry.map((p) => ({
+      windingRule: p.windingRule,
+      data: p.data,
+    })),
+  };
 }
 
 async function serializeAsRaster(node: SceneNode): Promise<{
@@ -228,19 +230,18 @@ async function serializeNode(node: SceneNode): Promise<SerializedNode | null> {
 
   switch (node.type) {
     case "TEXT": {
-      // Flatten text to vector outlines — Figma has already shaped and laid out the text.
-      // This avoids needing font files, HarfBuzz, or a text layout engine.
-      // Use the flattened node's transform: figma.flatten() bakes rotation/skew into
-      // the vertices, so we must NOT re-apply the original TextNode's rotating transform.
+      // Text → vector outlines via the TextNode's own fillGeometry. Treated
+      // identically to any other GeometryMixin shape so multi-select world
+      // coords line up. Fonts must be loaded first; fillGeometry returns
+      // empty paths for unloaded fonts.
       await loadFontsForText(node);
-      const { geometry, fills, transform: flattenTransform } = flattenToVector(node);
       return {
         kind: "shape",
         id: node.id,
         name: node.name,
-        transform: flattenTransform,
-        geometry,
-        fills,
+        transform,
+        geometry: textToVectorPaths(node),
+        fills: serializePaints(node.fills),
         strokes: serializePaints(node.strokes),
         strokeWeight: typeof node.strokeWeight === "number" ? node.strokeWeight : 1,
         strokeAlign: node.strokeAlign,
