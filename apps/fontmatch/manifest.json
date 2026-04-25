@@ -1,0 +1,11 @@
+{
+  "name": "FontMatch",
+  "id": "fontmatch-dev",
+  "api": "1.0.0",
+  "main": "src/main.ts",
+  "editorType": ["figma"],
+  "networkAccess": {
+    "allowedDomains": ["none"],
+    "devAllowedDomains": ["http://localhost:5174"]
+  }
+}
