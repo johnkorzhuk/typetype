@@ -1,0 +1,22 @@
+{
+  "name": "@typetype/canvas-engine",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "main": "./src/index.ts",
+  "types": "./src/index.ts",
+  "exports": {
+    ".": "./src/index.ts"
+  },
+  "scripts": {
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@typetype/plugin-protocol": "workspace:*",
+    "@typetype/renderer": "workspace:*",
+    "@tanstack/store": "^0.8.0"
+  },
+  "devDependencies": {
+    "@webgpu/types": "^0.1.68"
+  }
+}

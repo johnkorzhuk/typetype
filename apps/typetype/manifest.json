@@ -1,0 +1,15 @@
+{
+  "name": "TypeType",
+  "id": "typetype-editorial-engine",
+  "api": "1.0.0",
+  "main": "src/main.ts",
+  "editorType": ["figma"],
+  "networkAccess": {
+    "allowedDomains": [
+      "https://fonts.gstatic.com",
+      "https://www.googleapis.com"
+    ],
+    "reasoning": "Google Fonts for font file access",
+    "devAllowedDomains": ["http://localhost:5173"]
+  }
+}

@@ -1,0 +1,21 @@
+{
+  "name": "typetype-plugin",
+  "version": "0.0.0",
+  "private": true,
+  "type": "module",
+  "scripts": {
+    "dev": "plugma dev",
+    "build": "plugma build",
+    "release": "plugma release",
+    "typecheck": "tsc --noEmit"
+  },
+  "dependencies": {
+    "@typetype/figma-export": "workspace:*",
+    "@typetype/plugin-protocol": "workspace:*"
+  },
+  "devDependencies": {
+    "@figma/plugin-typings": "^1.110.0",
+    "plugma": "^2.2.3",
+    "vite": "7.1.2"
+  }
+}

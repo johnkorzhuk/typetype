@@ -1,37 +1,19 @@
 {
-  "name": "typetype",
+  "name": "typetype-monorepo",
   "version": "0.1.0",
   "private": true,
   "type": "module",
   "scripts": {
-    "dev:plugin": "vite build --config vite.config.plugin.ts --watch",
-    "dev:hosted": "vite --config vite.config.hosted.ts",
-    "dev": "pnpm build:ui && concurrently \"pnpm dev:plugin\" \"pnpm dev:hosted\"",
-    "build:plugin": "vite build --config vite.config.plugin.ts",
-    "build:ui": "vite build --config vite.config.ui.ts",
-    "build:hosted": "vite build --config vite.config.hosted.ts",
-    "build": "pnpm build:plugin && pnpm build:ui && pnpm build:hosted",
-    "typecheck": "tsc --noEmit"
-  },
-  "dependencies": {
-    "react": "19.2.0",
-    "react-dom": "19.2.0",
-    "@tanstack/store": "^0.8.0",
-    "@tanstack/react-store": "^0.8.0"
+    "dev:typetype": "concurrently -n hosted,plugin \"pnpm --filter @typetype/hosted-typetype dev\" \"pnpm --filter typetype-plugin dev\"",
+    "dev:fontmatch": "concurrently -n hosted,plugin \"pnpm --filter @typetype/hosted-fontmatch dev\" \"pnpm --filter fontmatch-plugin dev\"",
+    "build:typetype": "pnpm --filter typetype-plugin build && pnpm --filter @typetype/hosted-typetype build",
+    "build:fontmatch": "pnpm --filter fontmatch-plugin build && pnpm --filter @typetype/hosted-fontmatch build",
+    "build": "pnpm -r build",
+    "typecheck": "pnpm -r typecheck"
   },
   "devDependencies": {
-    "@figma/plugin-typings": "^1.110.0",
     "@types/node": "^22.18.12",
-    "@types/react": "^19.0.0",
-    "@types/react-dom": "^19.0.0",
-    "@vitejs/plugin-react": "^4.7.0",
-    "@webgpu/types": "^0.1.68",
-    "babel-plugin-react-compiler": "latest",
     "concurrently": "^9.0.0",
-    "typescript": "^5.9.3",
-    "vite": "7.1.2",
-    "vite-plugin-singlefile": "^2.0.0",
-    "vite-plugin-wasm": "^3.5.0",
-    "vite-plugin-top-level-await": "^1.6.0"
+    "typescript": "^5.9.3"
   }
 }
