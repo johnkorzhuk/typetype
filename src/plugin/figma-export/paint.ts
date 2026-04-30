@@ -1,4 +1,4 @@
-import type { SerializedPaint } from "@typetype/plugin-protocol/messages";
+import type { SerializedPaint } from "../../protocol/messages";
 
 /**
  * Convert a Figma Paint to its serialized form. Returns null if the paint is

@@ -3,14 +3,14 @@ import {
   RasterRenderer,
   pngToTexture,
   processGeometryForGPU,
-} from "@typetype/renderer";
+} from "../renderer";
 import type {
   ShapeInstance,
   SlugRendererOptions,
   RasterInstance,
   GPUShapeData,
-} from "@typetype/renderer";
-import type { SerializedNode } from "@typetype/plugin-protocol";
+} from "../renderer";
+import type { SerializedNode } from "../../protocol";
 import {
   sceneNodeStore,
   importNodes as storeImportNodes,
@@ -301,7 +301,7 @@ export class CanvasEngine {
     const decoded = await Promise.all(
       rasterPending.map((r) =>
         pngToTexture(this.device!, r.png).catch((e) => {
-          console.error(`[typetype] Failed to decode raster "${r.id}":`, e);
+          console.error(`[yaw] Failed to decode raster "${r.id}":`, e);
           return null;
         }),
       ),

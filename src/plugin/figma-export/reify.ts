@@ -5,16 +5,14 @@ import type {
   SerializedGroupNode,
   SerializedRasterNode,
   NodeTransform,
-} from "@typetype/plugin-protocol/messages";
+} from "../../protocol/messages";
 
 /**
- * Reify (write-back) APIs — the inverse of selection.ts. Both plugins consume
- * these to turn serialized payloads back into Figma nodes. Implementations
- * are deliberately stubbed: typetype's write-back is on the roadmap but not
- * yet built (current main.ts shows `figma.notify("Write-back not yet
- * implemented")`), and fontmatch will need the SVG path first. The
- * signatures here are the contract — implementer fills in the bodies in a
- * follow-up PR.
+ * Reify (write-back) APIs — the inverse of selection.ts. Turns serialized
+ * payloads back into Figma nodes. Implementations are deliberately stubbed:
+ * write-back is on the roadmap but not yet built (current main.ts shows
+ * `figma.notify("Write-back not yet implemented")`). The signatures here are
+ * the contract — implementer fills in the bodies in a follow-up PR.
  */
 
 export interface ReifyOptions {
