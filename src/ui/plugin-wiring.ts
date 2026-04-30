@@ -1,6 +1,6 @@
-import { sendToPlugin, onPluginMessage } from "@typetype/plugin-protocol/bridge";
-import type { SerializedNode } from "@typetype/plugin-protocol/messages";
-import type { CanvasEngine } from "@typetype/canvas-engine";
+import { sendToPlugin, onPluginMessage } from "../protocol/bridge";
+import type { SerializedNode } from "../protocol/messages";
+import type { CanvasEngine } from "./canvas-engine";
 
 /**
  * Wire the plugin bridge to the engine. Must be called AFTER

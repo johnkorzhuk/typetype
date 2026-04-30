@@ -4,7 +4,7 @@ import wasm from "vite-plugin-wasm";
 import topLevelAwait from "vite-plugin-top-level-await";
 
 /**
- * Hosted UI for the TypeType plugin (React + WebGPU + WASM).
+ * Hosted UI for the Yaw plugin (React + WebGPU + WASM).
  * Served on a real origin (localhost in dev, CDN in prod) so WebGPU and WASM
  * work — Figma's plugin iframe redirects here on load.
  */
@@ -24,7 +24,7 @@ function wasmCachePlugin(): Plugin {
 }
 
 export default defineConfig({
-  root: "src",
+  root: "src/ui",
   server: {
     port: 5173,
     headers: {
@@ -33,7 +33,7 @@ export default defineConfig({
     },
   },
   build: {
-    outDir: "../dist",
+    outDir: "../../dist-ui",
     emptyOutDir: true,
   },
   plugins: [

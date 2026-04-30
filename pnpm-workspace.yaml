@@ -1,8 +1,0 @@
-packages:
-  - 'apps/*'
-  - 'hosted/*'
-  - 'packages/*'
-
-ignoredBuiltDependencies:
-  - '@swc/core'
-  - esbuild

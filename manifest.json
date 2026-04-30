@@ -1,8 +1,8 @@
 {
-  "name": "TypeType",
-  "id": "typetype-editorial-engine",
+  "name": "Yaw",
+  "id": "yaw",
   "api": "1.0.0",
-  "main": "src/main.ts",
+  "main": "src/plugin/main.ts",
   "editorType": ["figma"],
   "networkAccess": {
     "allowedDomains": [

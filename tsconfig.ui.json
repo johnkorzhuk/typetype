@@ -1,6 +1,6 @@
 {
-  "extends": "../../tsconfig.base.json",
-  "include": ["src/**/*.ts", "src/**/*.tsx"],
+  "extends": "./tsconfig.base.json",
+  "include": ["src/ui/**/*.ts", "src/ui/**/*.tsx", "src/protocol/**/*.ts"],
   "compilerOptions": {
     "jsx": "react-jsx",
     "lib": ["ES2022", "DOM", "DOM.Iterable"],

@@ -1,5 +1,5 @@
-import { serializeSelection } from "@typetype/figma-export";
-import type { UIMessage } from "@typetype/plugin-protocol/messages";
+import { serializeSelection } from "./figma-export";
+import type { UIMessage } from "../protocol/messages";
 
 // Redirect the plugin iframe to the hosted UI.
 // This gives the iframe a real origin, unlocking WebGPU and WASM.
@@ -29,7 +29,7 @@ export default function () {
         break;
       }
       case "write-back": {
-        // TODO: implement write-back via @typetype/figma-export reify
+        // TODO: implement write-back via ./figma-export reify
         figma.notify("Write-back not yet implemented");
         break;
       }

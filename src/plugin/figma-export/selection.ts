@@ -8,7 +8,7 @@ import type {
   SerializedPathGeometry,
   SerializedRasterGeometry,
   NodeTransform,
-} from "@typetype/plugin-protocol/messages";
+} from "../../protocol/messages";
 import { serializePaints } from "./paint";
 
 function extractTransform(node: SceneNode): NodeTransform {
@@ -353,7 +353,7 @@ export async function serializeSelection(): Promise<void> {
       if (!serialized) continue;
       figma.ui.postMessage({ type: "selection-node", node: serialized });
     } catch (e) {
-      console.error(`[typetype] Failed to serialize node "${node.name}" (${node.type}):`, e);
+      console.error(`[yaw] Failed to serialize node "${node.name}" (${node.type}):`, e);
     }
   }
 

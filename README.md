@@ -1,68 +1,53 @@
-# typetype monorepo
+# Yaw
 
-Two Figma plugins (typetype, fontmatch) sharing a WebGPU renderer pipeline
-and Figma-export packages.
+Single Figma plugin: serializes the current selection from the Figma sandbox
+and renders it in a hosted UI iframe (React + WebGPU).
 
 ## Layout
 
 ```
-apps/
-  typetype/        # typetype Plugma plugin (manifest.json + src/main.ts)
-  fontmatch/       # fontmatch Plugma plugin (skeleton)
-hosted/
-  typetype/        # React + WebGPU UI loaded into the typetype iframe
-  fontmatch/       # placeholder hosted UI for fontmatch
+manifest.json            # plugma reads this — name "Yaw", main src/plugin/main.ts
+vite.config.ts           # plugma's sandbox config (kept empty)
+vite.ui.config.ts        # hosted UI config (port 5173, COEP/COOP, wasm)
+tsconfig.{base,plugin,ui}.json
+src/
+  plugin/                # Figma sandbox bundle
+    main.ts              # showUI + selectionchange → serializeSelection
+    figma-export/        # selection ↔ wire-format conversion
+  protocol/              # shared wire-format types + iframe bridge
+  ui/                    # hosted React UI (Vite root)
+    index.html, main.tsx, App.tsx, plugin-wiring.ts
+    canvas-engine/       # engine, viewport, drag, scene store
+    renderer/            # WebGPU Slug glyph + raster pipeline
 packages/
-  plugin-protocol/   # @typetype/plugin-protocol — wire format + bridge
-  renderer/          # @typetype/renderer — Slug glyph + raster pipeline
-  canvas-engine/     # @typetype/canvas-engine — engine, viewport, drag, scene store
-  figma-export/      # @typetype/figma-export — selection serialize + reify
-  gpufont-preprocessor/  # Rust crate (wasm-pack)
+  gpufont-preprocessor/  # Rust crate (wasm-pack), standalone
 ```
 
 ## Develop
 
-Both plugins run their plugin-sandbox watcher via Plugma and their hosted UI
-via Vite. They use different ports (5173 / 5174) so you can run them
-concurrently.
-
 ```bash
 pnpm install
-pnpm dev:typetype    # plugma dev (sandbox watch) + hosted UI on :5173
-pnpm dev:fontmatch   # plugma dev + hosted UI on :5174
+pnpm dev                 # plugma watcher + hosted UI on :5173
 ```
+
+`dev:plugin` and `dev:ui` are also available individually.
 
 ## Build
 
 ```bash
-pnpm build:typetype    # writes apps/typetype/dist/{manifest.json,main.js}
-pnpm build:fontmatch   # writes apps/fontmatch/dist/...
-pnpm build             # everything (recursive)
-pnpm typecheck         # everything
+pnpm build               # writes dist/ (plugma) and dist-ui/ (hosted UI)
+pnpm typecheck
 ```
 
-## Loading the plugins in Figma
+The plugin's `dist/manifest.json` and `dist/main.js` go into Figma; `dist-ui/`
+is what you deploy to a CDN as the hosted UI.
 
-Each plugin has its own manifest. In Figma desktop:
+## Loading in Figma
 
-1. Plugins → Development → Import plugin from manifest…
-2. Select `apps/typetype/dist/manifest.json` (after `pnpm build:typetype`),
-   or `apps/fontmatch/dist/manifest.json` for the second plugin.
-
-Repeat for both — Figma doesn't auto-discover them.
-
-## Sharing code
-
-- **`@typetype/plugin-protocol`** — wire format + iframe bridge. Both sides
-  of the iframe boundary import from this. The plugin sandbox uses
-  `/messages` (types only); the hosted UI uses both `/messages` and
-  `/bridge` (DOM).
-- **`@typetype/figma-export`** — runs in the plugin sandbox. `serializeSelection`
-  is the Figma-scene → wire format direction. `reifyAll` is the inverse
-  (write-back); currently stubbed pending implementation.
-- **`@typetype/renderer`** — pure WebGPU + Slug rendering. Framework-free.
-- **`@typetype/canvas-engine`** — runtime that consumes wire-format payloads
-  and drives the renderer. React-free.
-
-The hosted UIs glue React + the canvas engine together for their respective
-plugins.
+1. `pnpm build:plugin` (or `pnpm dev` to watch).
+2. Figma desktop → Plugins → Development → Import plugin from manifest…
+3. Pick `dist/manifest.json`.
+4. Run **Yaw** from the Plugins menu. The iframe redirects to
+   `http://localhost:5173` in dev (or your hosted URL in prod). Selecting
+   anything on the canvas triggers an auto-import that renders in the WebGPU
+   canvas.

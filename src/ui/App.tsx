@@ -5,7 +5,7 @@ import {
   ViewportController,
   DragController,
   sceneNodeStore,
-} from "@typetype/canvas-engine";
+} from "./canvas-engine";
 import { wirePlugin } from "./plugin-wiring";
 
 export function App() {
@@ -43,7 +43,7 @@ export function App() {
         // fast selection-done can't race past an uninitialized engine.
         disposers.push(wirePlugin(engine));
       },
-      (err) => console.error("[typetype] engine init failed:", err),
+      (err) => console.error("[yaw] engine init failed:", err),
     );
 
     return () => {
